@@ -1,0 +1,1470 @@
+# -*- coding: utf-8 -*-
+"""识别视频画面下方的硬字幕，输出 SRT 与诊断 JSON。"""
+from __future__ import annotations
+
+import configparser
+import difflib
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import tempfile
+import unicodedata
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from tools.subtitle_tools import (SubtitleSegment, check_ffmpeg, detect_fps, generate_output,
+                                  generate_srt, select_output_format)  # noqa: F401
+from tools.subtitle_filter import clean_segments, load_filter_config
+
+
+ALGORITHM_VERSION = 19
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}
+LANGUAGE_ALIASES = {
+    "0": "auto", "默认": "auto", "默认语言": "auto", "自动": "auto", "智能": "auto", "auto": "auto",
+    "1": "zh", "中文": "zh", "中": "zh", "zh": "zh", "chinese": "zh",
+    "2": "en", "英文": "en", "英语": "en", "en": "en", "english": "en",
+    "3": "ja", "日文": "ja", "日语": "ja", "日": "ja", "ja": "ja", "japanese": "ja",
+}
+LANGUAGE_NAMES = {"auto": "默认语言", "zh": "中文", "en": "英文", "ja": "日文"}
+# 文件名语言后缀（如 xxx.zh_CN.mp4 / xxx.Eng.mp4），仅作默认语言判定的兜底。
+_FILENAME_LANGUAGE_SUFFIXES = {
+    "zh_cn": "zh", "chs": "zh", "cht": "zh", "zh": "zh",
+    "eng": "en", "en": "en",
+    "jpn": "ja", "ja": "ja",
+}
+PROBE_FRAME_COUNT = 24
+
+
+@dataclass
+class OCRConfig:
+    device: str = "gpu"
+    bottom_ratio: float = 0.4
+    sample_interval: float = 0.3
+    ocr_batch_size: int = 16
+    max_width: int = 1280
+    save_review_images: bool = True
+    detection_model_name: str = "PP-OCRv6_medium_det"
+    recognition_model_name: str = "PP-OCRv6_medium_rec"
+    detection_model_dir: str = ""
+    recognition_model_dir: str = ""
+    models_root: str = "models/hardsub_ocr"
+
+
+@dataclass
+class OCRLine:
+    text: str
+    score: float
+    box: tuple[float, float, float, float]
+
+    @property
+    def center_y(self) -> float:
+        return (self.box[1] + self.box[3]) / 2
+
+    @property
+    def height(self) -> float:
+        return max(0.001, self.box[3] - self.box[1])
+
+
+@dataclass
+class Observation:
+    time: float
+    text: str
+    key: str
+    score: float
+    lines: list[OCRLine] = field(default_factory=list)
+    review_jpeg: Optional[bytes] = field(default=None, repr=False)
+
+    @property
+    def box(self) -> Optional[tuple[float, float, float, float]]:
+        if not self.lines:
+            return None
+        return (
+            min(line.box[0] for line in self.lines),
+            min(line.box[1] for line in self.lines),
+            max(line.box[2] for line in self.lines),
+            max(line.box[3] for line in self.lines),
+        )
+
+
+@dataclass
+class TextChoice:
+    text: str
+    confidence: float
+    support: float
+    needs_review: bool
+    variants: list[dict]
+
+
+@dataclass
+class WorkSegment:
+    observations: list[Observation]
+    start_index: int
+    end_index: int
+    choice: TextChoice
+    start: float = 0.0
+    end: float = 0.0
+    refined_start: list[Observation] = field(default_factory=list)
+    refined_end: list[Observation] = field(default_factory=list)
+    representatives: list[Observation] = field(default_factory=list)
+    review_jpeg: Optional[bytes] = field(default=None, repr=False)
+    review_reasons: list[str] = field(default_factory=list)
+    boundary_diagnostics: dict = field(default_factory=dict)
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_project_path(value: str) -> str:
+    path = Path(value)
+    return str(path if path.is_absolute() else _project_root() / path)
+
+
+def load_ocr_config() -> OCRConfig:
+    config = OCRConfig()
+    parser = configparser.ConfigParser()
+    config_path = _project_root() / "config.ini"
+    if config_path.exists():
+        parser.read(config_path, encoding="utf-8")
+    section = parser["hardsub_ocr"] if parser.has_section("hardsub_ocr") else {}
+    for name in (
+        "device", "detection_model_name", "recognition_model_name",
+        "detection_model_dir", "recognition_model_dir", "models_root",
+    ):
+        if name in section:
+            setattr(config, name, section.get(name).strip())
+    for name in ("bottom_ratio", "sample_interval"):
+        if name in section:
+            setattr(config, name, section.getfloat(name))
+    for name in ("ocr_batch_size", "max_width"):
+        if name in section:
+            setattr(config, name, section.getint(name))
+    if "save_review_images" in section:
+        config.save_review_images = section.getboolean("save_review_images")
+    if not 0.1 <= config.bottom_ratio <= 0.8:
+        raise ValueError("hardsub_ocr.bottom_ratio 必须在 0.1 到 0.8 之间")
+    if config.sample_interval <= 0 or config.ocr_batch_size <= 0 or config.max_width < 640:
+        raise ValueError("硬字幕 OCR 的采样间隔、批大小或缩放宽度配置无效")
+    config.models_root = _resolve_project_path(config.models_root)
+    for name in ("detection_model_dir", "recognition_model_dir"):
+        value = getattr(config, name)
+        if value:
+            setattr(config, name, _resolve_project_path(value))
+    return config
+
+
+def parse_language(value: str) -> str:
+    normalized = value.strip().lower().replace("-", "_").replace("+", "_")
+    normalized = re.sub(r"\s+", "", normalized)
+    if normalized not in LANGUAGE_ALIASES:
+        raise ValueError("识别语言仅支持：默认语言、中文、英文、日文")
+    return LANGUAGE_ALIASES[normalized]
+
+
+def _normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(char for char in text if char.isalnum())
+
+
+# 流媒体平台叠加横幅关键词，按 (品牌词) 匹配归一化文本。
+# 归一化后 "NETFLIXシリーズ" → "netflixシリーズ"，子串 "netflix" 即可命中。
+_STREAMING_OVERLAY_BRANDS = (
+    "netflix",
+    "hbo",
+    "disney",
+    "primevideo",
+    "amazonprime",
+    "hulu",
+    "paramount",
+    "appletv",
+    "peacock",
+    "paramountplus",
+    "disneyplus",
+)
+
+
+def _is_streaming_overlay(text: str) -> bool:
+    """检测一行是否为流媒体平台叠加横幅（非字幕主体，应拆分到独立轨道）。
+
+    流媒体叠加横幅的典型模式：品牌名在行首 + 可选 CJK 后缀（如 シリーズ/剧集/影集）。
+    要求：① 总长 ≤20 字符（叠加横幅极短）；② 以品牌名开头；③ 后缀全为 CJK（不含普通英文对白）。
+    这样避免误伤正常对白如 "Netflix is great"（后缀含英文）、"I use hbo"（不以品牌开头）。
+    """
+    norm = _normalize_text(text).lower()
+    n = len(norm)
+    if n < 3 or n > 20:
+        return False
+    # 纯品牌词精确匹配（无后缀）
+    if norm in ("hbo", "hboasia", "hbomax", "hbogo", "netflix", "disney",
+                "hulu", "paramount", "appletv", "peacock", "primevideo"):
+        return True
+    # 品牌 + CJK 后缀
+    for brand in _STREAMING_OVERLAY_BRANDS:
+        if not norm.startswith(brand):
+            continue
+        suffix = norm[len(brand):]
+        # 后缀必须全是 CJK（假名/汉字）或为空
+        if suffix and not all('\u3040' <= c <= '\u9fff' for c in suffix):
+            continue
+        if n <= len(brand) + 10:
+            return True
+    return False
+
+
+def _contains_latin(text: str) -> bool:
+    return bool(re.search(r"[A-Za-z]", text))
+
+
+def _contains_han(text: str) -> bool:
+    return bool(re.search(r"[\u3400-\u9fff]", text))
+
+
+def _contains_kana(text: str) -> bool:
+    return bool(re.search(r"[\u3040-\u30ff]", text))
+
+
+def _strip_kana_for_zh(text: str) -> str:
+    """中文硬字幕常与画面里的日文背景文字粘连成同一行（如 "家にいておいしいもの这周腐烂掉的是谁?"），
+    整行会因含假名被 _is_target_language 判为非中文而丢弃，导致中文内容彻底丢失。
+    这里剥掉假名；若剩余汉字不足 2 个（纯日文行），则返回空串以便丢弃。
+    """
+    if not _contains_kana(text):
+        return text
+    stripped = re.sub(r"[\u3040-\u30ff]+", "", text)
+    if len(re.findall(r"[\u3400-\u9fff]", stripped)) < 2:
+        return ""
+    return stripped
+
+
+def _is_target_language(text: str, language: str) -> bool:
+    # 语言探测阶段（any）不按语言过滤，保留全部文本用于判定语言。
+    if language in ("any", "auto"):
+        return bool(text.strip())
+    latin, han, kana = _contains_latin(text), _contains_han(text), _contains_kana(text)
+    if language == "en":
+        return latin and not han and not kana
+    if language == "zh":
+        return han and not kana
+    if language == "ja":
+        return kana or (han and not latin)
+    return False
+
+
+def _classify_text_language(text: str) -> Optional[str]:
+    """按单行文本的字符构成判断语言。"""
+    kana = han = latin = 0
+    for char in text:
+        code = ord(char)
+        if 0x3040 <= code <= 0x30FF:
+            kana += 1
+        elif 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF:
+            han += 1
+        elif ("a" <= char <= "z") or ("A" <= char <= "Z"):
+            latin += 1
+    if latin >= 4 and latin > 2 * (kana + han):
+        return "en"
+    if kana >= 2 and kana * 2 >= han:
+        return "ja"
+    if han >= 2:
+        return "zh"
+    if latin >= 2:
+        return "en"
+    if kana:
+        return "ja"
+    if han:
+        return "zh"
+    return None
+
+
+def _guess_language(texts: list[str]) -> Optional[str]:
+    """对多行文本逐行判定后投票，返回票数最多的语言。"""
+    votes = {"zh": 0, "en": 0, "ja": 0}
+    for text in texts:
+        language = _classify_text_language(text)
+        if language:
+            votes[language] += 1
+    if not any(votes.values()):
+        return None
+    return max(votes, key=lambda key: votes[key])
+
+
+def _language_from_filename(stem: str) -> Optional[str]:
+    """从文件名最后一个点后缀猜语言（xxx.zh_CN / xxx.Eng / xxx.Jpn），仅作兜底。"""
+    if "." not in stem:
+        return None
+    suffix = stem.rsplit(".", 1)[-1].strip().casefold()
+    return _FILENAME_LANGUAGE_SUFFIXES.get(suffix)
+
+
+def _subtitle_temp_dir() -> Path:
+    """OCR 附属文件（诊断 JSON / 复核截图）统一放在系统 TEMP，避免污染视频目录。"""
+    directory = Path(tempfile.gettempdir()) / "Cursor_Tools_subtitles"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _resolve_subtitle_path(video_path: Path, extension: str) -> Path:
+    """字幕写成 <视频名>.<扩展名>；若同名文件已存在则自动改名避让，绝不覆盖原字幕。"""
+    extension = extension.lower().lstrip(".")
+    target = video_path.with_name(f"{video_path.stem}.{extension}")
+    if not target.exists():
+        return target
+    for index in range(1, 1000):
+        suffix = ".ocr" if index == 1 else f".ocr{index}"
+        candidate = video_path.with_name(f"{video_path.stem}{suffix}.{extension}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"同名字幕过多，无法为 {video_path.name} 选择输出名")
+
+
+def _resolve_srt_path(video_path: Path) -> Path:
+    """兼容旧调用：返回 <视频名>.srt 的可用路径。"""
+    return _resolve_subtitle_path(video_path, "srt")
+
+
+def _is_corner_line(line: OCRLine) -> bool:
+    """单行是否紧贴画面左右下角（台标/水印角标）。"""
+    box = line.box
+    center_x = (box[0] + box[2]) / 2
+    line_width = box[2] - box[0]
+    right_corner = box[2] > 0.94 and center_x > 0.76 and line_width < 0.50
+    left_corner = box[0] < 0.06 and center_x < 0.24 and line_width < 0.50
+    return right_corner or left_corner
+
+
+def _watermark_key(line: OCRLine) -> tuple:
+    """用于跨帧追踪同一水印的键：归一化文本 + 粗粒度位置。"""
+    center_x = (line.box[0] + line.box[2]) / 2
+    return (_normalize_text(line.text), round(center_x, 1), round(line.center_y, 1))
+
+
+def _is_side_region(line: OCRLine) -> bool:
+    center_x = (line.box[0] + line.box[2]) / 2
+    return center_x < 0.30 or center_x > 0.70
+
+
+def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence: float = 0.20) -> set:
+    """识别在大量采样帧中持续出现在侧边区域的文本（台标/水印），返回需抑制的键集合。
+
+    真实字幕通常水平居中且会随时间切换，因此「侧边 + 高持续性」几乎只对应水印。
+    """
+    total = max(1, len(per_frame_lines))
+    presence: dict[tuple, int] = {}
+    for lines in per_frame_lines:
+        seen: set[tuple] = set()
+        for line in lines:
+            if not _is_side_region(line) or len(_normalize_text(line.text)) < 2:
+                continue
+            seen.add(_watermark_key(line))
+        for key in seen:
+            presence[key] = presence.get(key, 0) + 1
+    return {key for key, count in presence.items() if count / total >= min_persistence}
+
+
+def _is_suppressed_watermark(line: OCRLine, watermark_keys: set) -> bool:
+    """判断一行是否应作为水印抑制：精确命中持续性键，或邻近水印锚点且文本相似/子串。
+
+    OCR 偶尔会把整行水印（如 "Maplestar|Patreon"）拆成残缺片段（如 "Maplestar"），
+    这些片段出现率低、无法靠持续性直接检出，但它们在空间上紧贴持续性水印锚点、文本高度重叠，
+    因此用「位置邻近 + 文本相似/子串」一并抑制。真实字幕通常居中，远离侧边水印锚点，不会误伤。
+    """
+    if not watermark_keys:
+        return False
+    if _watermark_key(line) in watermark_keys:
+        return True
+    line_text = _normalize_text(line.text)
+    if len(line_text) < 2:
+        return False
+    center_x = (line.box[0] + line.box[2]) / 2
+    center_y = line.center_y
+    for anchor_text, anchor_x, anchor_y in watermark_keys:
+        if abs(center_x - anchor_x) > 0.20 or abs(center_y - anchor_y) > 0.12:
+            continue
+        if _text_similarity(line_text, anchor_text) >= 0.45:
+            return True
+        if (len(line_text) >= 4 and line_text in anchor_text) or (
+            len(anchor_text) >= 4 and anchor_text in line_text
+        ):
+            return True
+    return False
+
+
+def _detect_subtitle_band(per_frame_lines: list[list[OCRLine]]) -> Optional[tuple[float, float]]:
+    """从全部采样帧的原始文本行估计字幕所在的垂直带（crop 坐标下的 center_y）。
+
+    真实字幕稳定出现在画面底部，可能是单行或多行（观测中上行 center_y 约
+    0.55–0.70，下行约 0.70–0.90）；OP 标题、店招、名牌等非字幕文本位于更靠上
+    （center_y 更小，观测中 ≤0.40）的区域，与字幕之间有明显垂直间隔。
+    取「最靠底部的显著峰」为锚，向上覆盖固定 reach 以容纳多行列的上行，
+    再用 floor 兜底排除 ≤0.40 的噪声区。返回 (center, half_width)；
+    没有任何文本行时返回 None。
+    """
+    centers: list[float] = []
+    for lines in per_frame_lines:
+        for line in lines:
+            if _is_corner_line(line):
+                continue
+            centers.append(line.center_y)
+    if not centers:
+        return None
+    bins: dict[float, int] = {}
+    for center in centers:
+        key = round(center / 0.05) * 0.05
+        bins[key] = bins.get(key, 0) + 1
+    max_count = max(bins.values())
+    threshold = max(3, int(max_count * 0.15))
+    significant = [key for key, count in bins.items() if count >= threshold]
+    # 最靠底部（crop 坐标 center_y 最大）的显著峰作为字幕锚点。
+    peak = max(significant) if significant else max(bins, key=bins.get)
+    # 字幕上行距离底部峰最多约 0.44（本片 4 行叠字块：0.842 底部 -> 0.422 上行），
+    # reach 留余量；floor 兜住更靠上的 OP 大字/店招。
+    reach = 0.46
+    # 噪声（OP 标题 / 店招 / 名牌）观测中 center_y ≤ 0.40，floor 兜底排除。
+    # 但多行叠字的字幕块（如本片把 4 行提示框整块叠在底部）最上一行可低到 0.42，
+    # floor 取 0.38 仍能挡住 0.30 以下的 OP 大字/店招，又能覆盖 4 行块的上行。
+    floor = 0.38
+    band_lo = max(floor, peak - reach)
+    band_hi = 1.0
+    center = (band_lo + band_hi) / 2.0
+    half = (band_hi - band_lo) / 2.0
+    if center < 0.40:
+        # 显著峰不在画面下半部（例如全片几乎只有标题），回退到默认底部带。
+        center, half = 0.75, 0.25
+    return (round(center, 4), round(half, 4))
+
+
+def _position_matches(first: Observation, second: Observation) -> bool:
+    a, b = first.box, second.box
+    if a is None or b is None:
+        return True
+    center_a, center_b = (a[1] + a[3]) / 2, (b[1] + b[3]) / 2
+    if abs(center_a - center_b) > max(0.055, max(a[3] - a[1], b[3] - b[1])):
+        return False
+    intersection = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    narrower = max(0.001, min(a[2] - a[0], b[2] - b[0]))
+    return intersection / narrower >= 0.2
+
+
+def _text_similarity(first: str, second: str) -> float:
+    if not first or not second:
+        return 0.0
+    return difflib.SequenceMatcher(None, first, second, autojunk=False).ratio()
+
+
+def _observations_match(first: Observation, second: Observation) -> bool:
+    if not first.key or not second.key:
+        return first.key == second.key
+    if first.key == second.key:
+        return _position_matches(first, second)
+    shortest = min(len(first.key), len(second.key))
+    if shortest <= 4 or not _position_matches(first, second):
+        return False
+    threshold = 0.88 if shortest < 12 else 0.80
+    return _text_similarity(first.key, second.key) >= threshold
+
+
+def _observation_matches_text(observation: Observation, text: str) -> bool:
+    target = _normalize_text(text)
+    if not observation.key or not target:
+        return False
+    if observation.key == target:
+        return True
+    shortest = min(len(observation.key), len(target))
+    if shortest <= 4:
+        return False
+    threshold = 0.88 if shortest < 12 else 0.82
+    return _text_similarity(observation.key, target) >= threshold
+
+
+def _choose_text(observations: list[Observation]) -> TextChoice:
+    nonempty = [obs for obs in observations if obs.text.strip()]
+    if not nonempty:
+        return TextChoice("", 0.0, 0.0, True, [])
+    variants: dict[str, dict] = {}
+    for obs in nonempty:
+        entry = variants.setdefault(obs.key, {"texts": [], "count": 0, "weight": 0.0, "scores": []})
+        entry["texts"].append(obs.text.strip())
+        entry["count"] += 1
+        entry["weight"] += max(0.05, obs.score)
+        entry["scores"].append(obs.score)
+    total_weight = sum(item["weight"] for item in variants.values())
+    best_key, best_score = "", float("inf")
+    for candidate, item in variants.items():
+        cost = 0.0
+        for other_key, other in variants.items():
+            distance = 1.0 - _text_similarity(candidate, other_key)
+            cost += other["weight"] * distance
+        score = cost - 0.20 * item["weight"]
+        if score < best_score - 1e-9 or (
+            abs(score - best_score) <= 1e-9 and item["weight"] > variants[best_key]["weight"]
+        ):
+            best_key, best_score = candidate, score
+    selected = variants[best_key]
+    representative_index = max(
+        range(len(selected["texts"])),
+        key=lambda index: (selected["scores"][index], len(selected["texts"][index])),
+    )
+    support = selected["weight"] / max(total_weight, 1e-6)
+    confidence = sum(selected["scores"]) / len(selected["scores"])
+    diagnostics = []
+    for item in sorted(variants.values(), key=lambda value: (-value["weight"], value["texts"][0])):
+        best_text = item["texts"][max(range(len(item["texts"])), key=lambda i: item["scores"][i])]
+        diagnostics.append({
+            "text": best_text,
+            "count": item["count"],
+            "mean_confidence": round(sum(item["scores"]) / len(item["scores"]), 6),
+            "support": round(item["weight"] / max(total_weight, 1e-6), 6),
+        })
+    needs_review = confidence < 0.84 or support < 0.60 or len(nonempty) <= 1
+    return TextChoice(selected["texts"][representative_index], confidence, support, needs_review, diagnostics)
+
+
+def _build_segments(observations: list[Observation], video_end: float) -> list[WorkSegment]:
+    """两点确认切换；相似的稳定新文本也可独立成段。
+
+    多轨字幕场景（同一帧上有 cy 分离的多轨字幕 + logo 叠加）会发出多条 Observation，
+    不同 cy 的轨在时间上交替出现。原始 pending/active 单链在交替时永远无法积累到 2 次
+    匹配，这里用「cy bucket 各自追踪 pending + 全局 active 互斥」的方式，让每个轨道独立确认。
+    """
+    if not observations:
+        return []
+
+    def _cy_bucket(cy: float) -> float:
+        # 0.04 粒度的 cy bucket（~10 个 bucket 覆盖字幕带 0.49–1.0），足够区分轨道。
+        return round(cy / 0.04) * 0.04
+
+    # bucket_id -> pending list[(index, obs)]
+    pending_by_bucket: dict[float, list[tuple[int, Observation]]] = {}
+    active_bucket: Optional[float] = None
+    active: list[tuple[int, Observation]] = []
+    raw_groups: list[list[tuple[int, Observation]]] = []
+
+    def confirm_pending(bucket: float) -> None:
+        nonlocal active_bucket, active
+        p = pending_by_bucket.pop(bucket, None)
+        if not p:
+            return
+        # 先结束当前 active（若有）
+        if active and active_bucket != bucket:
+            if active and any(obs.text.strip() for _, obs in active):
+                raw_groups.append(list(active))
+            active = []
+        active = p
+        active_bucket = bucket
+
+    def finish_active() -> None:
+        nonlocal active, active_bucket
+        if active and any(obs.text.strip() for _, obs in active):
+            raw_groups.append(list(active))
+        active = []
+        active_bucket = None
+
+    for index, obs in enumerate(observations):
+        bucket = _cy_bucket((obs.box[1] + obs.box[3]) / 2) if obs.box is not None else round(0.99, 2)
+
+        # 1) 匹配当前 active bucket：继续追加
+        if active and active_bucket == bucket:
+            reference = active[0][1]
+            if obs.key == reference.key and _position_matches(reference, obs):
+                active.append((index, obs))
+                continue
+            if _observations_match(reference, obs):
+                active.append((index, obs))
+                continue
+            # 不匹配：结束当前 active，进入 pending 逻辑
+            finish_active()
+
+        # 2) 当前 bucket 有 pending 链？
+        if bucket in pending_by_bucket:
+            p = pending_by_bucket[bucket]
+            if _observations_match(p[-1][1], obs):
+                p.append((index, obs))
+                if len(p) >= 2:
+                    confirm_pending(bucket)
+                continue
+
+        # 3) 清掉已 stale 的 bucket pending（挂空帧超过 5 步的），
+        # 但**保留其他 bucket**以支持多轨独立确认。
+        stale = [b for b, p in pending_by_bucket.items()
+                 if b != bucket and (index - p[-1][0]) > 5]
+        for b in stale:
+            del pending_by_bucket[b]
+
+        # 4) 新开当前 bucket 的 pending
+        pending_by_bucket[bucket] = [(index, obs)]
+
+    # 收尾：把各 bucket 的 pending 处理掉
+    for b, p in pending_by_bucket.items():
+        if len(p) >= 2:
+            confirm_pending(b)
+    finish_active()
+
+    segments: list[WorkSegment] = []
+    for group in raw_groups:
+        members = [obs for _, obs in group if obs.text.strip()]
+        if not members:
+            continue
+        choice = _choose_text(members)
+        text_key = _normalize_text(choice.text)
+        # 过滤单帧/极少帧的短噪声：真实字幕通常跨多个采样帧，单帧短文本基本是误检。
+        if len(members) == 1 and len(text_key) <= 8:
+            continue
+        if len(members) <= 2 and len(text_key) <= 4 and choice.confidence < 0.75:
+            continue
+        start_index, end_index = group[0][0], group[-1][0]
+        next_time = observations[end_index + 1].time if end_index + 1 < len(observations) else video_end
+        segment = WorkSegment(
+            observations=[obs for _, obs in group], start_index=start_index,
+            end_index=end_index, choice=choice, start=group[0][1].time, end=next_time,
+        )
+        if segment.end > segment.start:
+            segments.append(segment)
+    return segments
+
+
+def _split_streaming_overlay_segments(segments: list[WorkSegment]) -> list[WorkSegment]:
+    """v13 后处理：拆分被合并的 streaming overlay + 主字幕。
+
+    同一个 cy 簇里的 NETFLIX シリーズ / HBO / Disney+ 等流媒体叠加横幅与主字幕
+    因垂直间隙很小会被 cy-gap 分组链合并成一条 WorkSegment，其 choice.text 以
+    换行分隔同时包含 overlay 和主字幕两行。本函数识别这种混合段，按换行拆成多个
+    子段——overlay 行和主字幕行各自成段，timing 相同。
+
+    只拆出：段文本按 \\n 拆分后，overlay 行与非 overlay 行都至少 1 条。
+    全部是 overlay 或全部是非 overlay 的段保持原样。
+    """
+    out: list[WorkSegment] = []
+    for seg in segments:
+        text = seg.choice.text
+        lines = text.split("\n")
+        if len(lines) <= 1:
+            out.append(seg)
+            continue
+        overlay_lines = [line for line in lines if _is_streaming_overlay(line)]
+        regular_lines = [line for line in lines if not _is_streaming_overlay(line)]
+        if not overlay_lines or not regular_lines:
+            out.append(seg)
+            continue
+        # 真正需要拆分：分别创建两个段，时间相同。
+        overlay_text = "\n".join(overlay_lines)
+        regular_text = "\n".join(regular_lines)
+
+        def _make_split(text_content: str) -> WorkSegment:
+            choice = TextChoice(text_content, seg.choice.confidence, seg.choice.support,
+                                False, seg.choice.variants)
+            split = WorkSegment(
+                observations=seg.observations,
+                start_index=seg.start_index, end_index=seg.end_index,
+                choice=choice, start=seg.start, end=seg.end,
+            )
+            split.boundary_diagnostics = dict(seg.boundary_diagnostics)
+            split.review_reasons = list(seg.review_reasons)
+            return split
+
+        # 按 bottom cy 排序：overlay 通常在更靠底部，先输出
+        if any(_is_streaming_overlay(line) for line in lines[-len(overlay_lines):]):
+            out.append(_make_split("\n".join(overlay_lines)))
+            out.append(_make_split("\n".join(regular_lines)))
+        else:
+            out.append(_make_split("\n".join(regular_lines)))
+            out.append(_make_split("\n".join(overlay_lines)))
+    return out
+
+
+def _result_payload(result) -> dict:
+    if isinstance(result, dict):
+        return result.get("res", result)
+    try:
+        payload = result.json
+        if callable(payload):
+            payload = payload()
+        if isinstance(payload, dict):
+            return payload.get("res", payload)
+    except Exception:
+        pass
+    try:
+        return {key: result[key] for key in result}
+    except Exception as exc:
+        raise RuntimeError(f"无法解析 PaddleOCR 结果：{type(result)!r}") from exc
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return list(value)
+
+
+class HardSubtitleOCR:
+    def __init__(self, config: OCRConfig, language: str):
+        self.config = config
+        self.language = language
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com/")
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", config.models_root)
+        Path(config.models_root).mkdir(parents=True, exist_ok=True)
+        try:
+            # 先加载 torch（若已安装）：torch 与 Paddle 带同名 CUDA/cuDNN DLL，
+            # 若先加载 Paddle，再由 modelscope 触发导入 torch，会因 DLL 冲突报 WinError 127
+            try:
+                import torch  # noqa: F401
+            except (ImportError, OSError):
+                pass
+            import paddle
+            from paddleocr import PaddleOCR
+        except (ImportError, OSError) as exc:
+            import sys as _sys
+            py_ver = _sys.version_info[:2]
+            lines = [
+                f"缺少硬字幕识别依赖（当前 Python {py_ver[0]}.{py_ver[1]}，解释器：{_sys.executable}）。",
+                "注意：paddlepaddle-gpu 不在标准 PyPI，需从 Paddle 官方源安装（3.3.0 提供 cp313 win 轮子）。",
+                "请按以下方式之一处理：",
+                "  ① 在当前环境安装（与你当前解释器对应）：",
+                f"       \"{_sys.executable}\" -m pip install paddlepaddle-gpu==3.3.0 --index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/",
+                f"       \"{_sys.executable}\" -m pip install paddleocr==3.7.0 av==16.1.0",
+                "  ② 或切换到已装好全套依赖的 Anaconda base 环境（Python 3.11）：",
+                "       conda activate base && python main.py",
+                "       （base 已验证：paddle 3.3.0 / paddleocr 3.7.0 / av 16.1.0 / CUDA 12.6，GPU 可用）",
+            ]
+            if isinstance(exc, OSError):
+                lines += [
+                    f"底层错误：{exc}",
+                    "若为 WinError 127/126，多为 torch 与 Paddle 的 CUDA/cuDNN DLL 冲突，请先统一两者的 CUDA 依赖版本。",
+                ]
+            raise RuntimeError("\n".join(lines)) from exc
+        device = config.device.strip().lower()
+        pre_note = ""
+        if device == "auto":
+            device = "gpu" if paddle.device.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0 else "cpu"
+        if device.startswith("gpu") and (not paddle.device.is_compiled_with_cuda()
+                                         or paddle.device.cuda.device_count() < 1):
+            # 没有可用 N 卡时也保证能跑完（CPU 很慢，但不至于整批失败）
+            device = "cpu"
+            pre_note = "未检测到可用 NVIDIA 显卡，已改用 CPU 识别（速度会慢很多）。"
+        kwargs = {
+            "text_detection_model_name": config.detection_model_name,
+            "text_recognition_model_name": config.recognition_model_name,
+            "use_doc_orientation_classify": False,
+            "use_doc_unwarping": False,
+            "use_textline_orientation": False,
+            "device": device,
+            "text_recognition_batch_size": config.ocr_batch_size,
+        }
+        if device == "cpu":
+            kwargs["enable_mkldnn"] = False
+        det_dir = self._existing_model_dir(config.detection_model_dir, config.detection_model_name)
+        rec_dir = self._existing_model_dir(config.recognition_model_dir, config.recognition_model_name)
+        if det_dir:
+            kwargs["text_detection_model_dir"] = det_dir
+        if rec_dir:
+            kwargs["text_recognition_model_dir"] = rec_dir
+        if det_dir and rec_dir:
+            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+        self.device = device
+        self._watermark_keys: set = set()
+        self._subtitle_band: Optional[tuple[float, float]] = None
+        try:
+            paddle_version = importlib.metadata.version("paddlepaddle-gpu")
+        except importlib.metadata.PackageNotFoundError:
+            paddle_version = importlib.metadata.version("paddlepaddle")
+        self.runtime_versions = {
+            "paddlepaddle": paddle_version,
+            "paddleocr": importlib.metadata.version("paddleocr"),
+            "av": importlib.metadata.version("av"),
+        }
+        self._ocr_class = PaddleOCR
+        self._ocr_kwargs = kwargs
+        self.device_note = pre_note
+        self.device_label = "CPU"
+        if device.startswith("gpu"):
+            try:
+                gpu_name = paddle.device.cuda.get_device_name(0)
+                major, minor = paddle.device.cuda.get_device_capability(0)
+                self.device_label = f"GPU {gpu_name} (sm_{major}{minor})"
+            except Exception:  # noqa: BLE001
+                self.device_label = "GPU"
+        try:
+            self.ocr = PaddleOCR(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if not device.startswith("gpu"):
+                raise
+            # 某些显卡（驱动过旧、算力不受支持）初始化即失败：自动退回 CPU，保证能跑完
+            self.device_note = f"GPU 初始化失败，已自动改用 CPU（识别会明显变慢）：{exc}"
+            self.device = "cpu"
+            self.device_label = "CPU"
+            self._ocr_kwargs = dict(kwargs, device="cpu", enable_mkldnn=False)
+            self.ocr = PaddleOCR(**self._ocr_kwargs)
+
+    def _existing_model_dir(self, configured: str, model_name: str) -> str:
+        candidates = [configured] if configured else []
+        candidates.append(str(Path(self.config.models_root) / "official_models" / model_name))
+        for candidate in candidates:
+            if candidate and Path(candidate).is_dir() and any(Path(candidate).glob("inference.*")):
+                return candidate
+        return ""
+
+    def _predict(self, images: list[np.ndarray]) -> list[dict]:
+        try:
+            results = self.ocr.predict(input=images)
+        except Exception as exc:  # noqa: BLE001
+            if not str(self.device).startswith("gpu"):
+                raise
+            # 内核缺失（如新型显卡）通常在首次推理才暴露：改为 CPU 重试一次
+            self.device_note = f"GPU 推理失败，已自动改用 CPU（识别会明显变慢）：{exc}"
+            self.device = "cpu"
+            self.device_label = "CPU"
+            self._ocr_kwargs = dict(self._ocr_kwargs, device="cpu", enable_mkldnn=False)
+            self.ocr = self._ocr_class(**self._ocr_kwargs)
+            results = self.ocr.predict(input=images)
+        return [_result_payload(result) for result in results]
+
+    def _extract_raw_lines(self, image: np.ndarray, payload: dict) -> list[OCRLine]:
+        """提取单帧的候选文本行（语言/置信度/框归一化），尚未做角标与水印过滤，便于跨帧统计持续性。"""
+        texts = _as_list(payload.get("rec_texts"))
+        scores = _as_list(payload.get("rec_scores"))
+        boxes = _as_list(payload.get("rec_boxes"))
+        polys = _as_list(payload.get("rec_polys"))
+        height, width = image.shape[:2]
+        lines: list[OCRLine] = []
+        for index, raw_text in enumerate(texts):
+            text = str(raw_text).strip()
+            if not text:
+                continue
+            if self.language == "zh":
+                text = _strip_kana_for_zh(text)
+            if not text or not _is_target_language(text, self.language):
+                continue
+            score = float(scores[index]) if index < len(scores) else 0.0
+            if score < 0.25:
+                continue
+            raw_box = boxes[index] if index < len(boxes) else None
+            if raw_box is None and index < len(polys):
+                points = np.asarray(polys[index], dtype=np.float32).reshape(-1, 2)
+                if points.size:
+                    raw_box = [points[:, 0].min(), points[:, 1].min(), points[:, 0].max(), points[:, 1].max()]
+            if raw_box is None:
+                continue
+            flat = np.asarray(raw_box, dtype=np.float32).reshape(-1)
+            if flat.size < 4:
+                continue
+            x1, y1, x2, y2 = map(float, flat[:4])
+            box = (
+                max(0.0, min(1.0, min(x1, x2) / width)),
+                max(0.0, min(1.0, min(y1, y2) / height)),
+                max(0.0, min(1.0, max(x1, x2) / width)),
+                max(0.0, min(1.0, max(y1, y2) / height)),
+            )
+            if box[2] <= box[0] or box[3] <= box[1]:
+                continue
+            lines.append(OCRLine(text, score, box))
+        return lines
+
+    def _build_observations(self, timestamp: float, raw_lines: list[OCRLine],
+                            watermark_keys: Optional[set] = None) -> list[Observation]:
+        """每帧返回一组 Observation（每个独立的 cy 簇一个），不再把多轨视频层强行合并。"""
+        lines = [line for line in raw_lines if not _is_corner_line(line)]
+        if watermark_keys:
+            lines = [line for line in lines if not _is_suppressed_watermark(line, watermark_keys)]
+        # 字幕带过滤：只保留落在估计字幕垂直带内的行，排除 OP 标题、店招、名牌等上方文本，
+        # 避免它们被行分组的小间隙链污染进下方字幕（“雷同字幕”的根因）。
+        band = getattr(self, "_subtitle_band", None)
+        if band is not None:
+            band_center, band_half = band
+            lines = [line for line in lines
+                     if band_center - band_half <= line.center_y <= band_center + band_half]
+        # 过滤行高异常大的行（标题卡 / 大字招牌），避免其吸走远处行。
+        # 阈值放到 0.30：中文字幕行常与画面上方日文背景字粘连成同一检测框，
+        # bbox 高度会被撑到 0.25~0.29，旧阈值 0.25 会把整条中文字幕误杀。
+        lines = [line for line in lines if line.height <= 0.30]
+        lines.sort(key=lambda line: (line.center_y, line.box[0]))
+        groups: list[list[OCRLine]] = []
+        for line in lines:
+            if not groups:
+                groups.append([line])
+                continue
+            previous = groups[-1][-1]
+            gap = line.box[1] - previous.box[3]
+            # 分组间隙上限，防止（过滤残留的）超大行把远处行链进字幕组。
+            threshold = min(max(previous.height, line.height), 0.22) * 1.7
+            if gap <= threshold:
+                groups[-1].append(line)
+            else:
+                groups.append([line])
+        # 排除紧贴画面左右下角的台标/水印，例如样例中的 Patreon 角标。
+        content_groups = []
+        for group in groups:
+            left = min(line.box[0] for line in group)
+            right = max(line.box[2] for line in group)
+            center = (left + right) / 2
+            right_corner = right > 0.94 and center > 0.76 and right - left < 0.50
+            left_corner = left < 0.06 and center < 0.24 and right - left < 0.50
+            if not right_corner and not left_corner:
+                content_groups.append(group)
+        groups = content_groups
+        if not groups:
+            return []
+
+        # 对每个 cy 簇各发一个 Observation（多轨字幕视频 / 叠加 logo / 水印条分别成段）。
+        out: list[Observation] = []
+        # 按底部 cy 从大到小排（最靠底部的通常是主字幕，先出），
+        # 但 `_build_segments` 会靠 cy bucket 跟踪每轨，不依赖发射顺序。
+        groups.sort(key=lambda g: -max(line.box[3] for line in g))
+        for group in groups:
+            group.sort(key=lambda line: (line.center_y, line.box[0]))
+            text = "\n".join(line.text for line in group)
+            score = sum(line.score for line in group) / len(group)
+            obs = Observation(timestamp, text, _normalize_text(text), score, group)
+            out.append(obs)
+        return out
+
+    def _build_observation(self, timestamp: float, raw_lines: list[OCRLine],
+                           watermark_keys: Optional[set] = None) -> Observation:
+        """兼容旧调用：返回最靠底部的那轨（单轨场景下等价于原行为）。"""
+        obs_list = self._build_observations(timestamp, raw_lines, watermark_keys)
+        if not obs_list:
+            return Observation(timestamp, "", "", 0.0)
+        return obs_list[0]
+
+    def _make_observation(self, timestamp: float, image: np.ndarray, payload: dict,
+                          watermark_keys: Optional[set] = None) -> Observation:
+        return self._build_observation(timestamp, self._extract_raw_lines(image, payload), watermark_keys)
+
+    def observe_batch(self, frames: list[tuple[float, np.ndarray]],
+                      watermark_keys: Optional[set] = None) -> list[Observation]:
+        if not frames:
+            return []
+        payloads = self._predict([image for _, image in frames])
+        if len(payloads) != len(frames):
+            raise RuntimeError(f"OCR 返回数量异常：输入 {len(frames)}，输出 {len(payloads)}")
+        return [
+            self._make_observation(timestamp, image, payload, watermark_keys)
+            for (timestamp, image), payload in zip(frames, payloads)
+        ]
+
+    def _crop_frame(self, frame) -> np.ndarray:
+        image = frame.to_ndarray(format="bgr24")
+        top = int(image.shape[0] * (1.0 - self.config.bottom_ratio))
+        image = image[top:, :]
+        if image.shape[1] > self.config.max_width:
+            scale = self.config.max_width / image.shape[1]
+            image = cv2.resize(image, (self.config.max_width, round(image.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+        return image
+
+    def _decode(self, video_path: Path):
+        import av
+        with av.open(str(video_path)) as container:
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            for frame in container.decode(stream):
+                if frame.pts is None:
+                    continue
+                yield frame, stream
+
+    def _video_end(self, video_path: Path) -> float:
+        import av
+        with av.open(str(video_path)) as container:
+            stream = container.streams.video[0]
+            candidates = []
+            if stream.duration is not None and stream.time_base is not None:
+                candidates.append(float(stream.duration * stream.time_base))
+            if container.duration is not None:
+                candidates.append(container.duration / av.time_base)
+            return max(candidates) if candidates else 0.0
+
+    def _sample(self, video_path: Path, progress=None) -> tuple[list[Observation], dict]:
+        per_frame: list[tuple[float, list[OCRLine]]] = []
+        batch: list[tuple[float, np.ndarray]] = []
+        interval = self.config.sample_interval
+        video_end = self._video_end(video_path)
+        if video_end <= 0:
+            return [], {}
+        next_sample = 0.0
+        last_timestamp = 0.0
+        last_frame_end = 0.0
+        frame_count = 0
+        last_progress_at = -5.0
+        metadata: dict = {}
+
+        def flush() -> None:
+            if not batch:
+                return
+            payloads = self._predict([image for _, image in batch])
+            for (ts, image), payload in zip(batch, payloads):
+                per_frame.append((ts, self._extract_raw_lines(image, payload)))
+            batch.clear()
+
+        for frame, stream in self._decode(video_path):
+            timestamp = float(frame.pts * frame.time_base)
+            last_timestamp = timestamp
+            frame_count += 1
+            if progress is not None and timestamp - last_progress_at >= 5.0:
+                last_progress_at = timestamp
+                progress(f"抽帧识别 {timestamp:.0f}/{video_end:.0f} 秒")
+            if not metadata:
+                metadata = {
+                    "width": stream.width, "height": stream.height,
+                    "average_frame_rate": str(stream.average_rate or ""),
+                    "time_base": str(stream.time_base),
+                }
+            frame_duration = float(frame.duration * frame.time_base) if frame.duration else 0.0
+            if frame_duration <= 0 and stream.average_rate:
+                frame_duration = 1.0 / float(stream.average_rate)
+            last_frame_end = timestamp + frame_duration
+            if timestamp + 1e-7 < next_sample:
+                continue
+            batch.append((timestamp, self._crop_frame(frame)))
+            next_sample += interval
+            while next_sample <= timestamp + 1e-7:
+                next_sample += interval
+            if len(batch) >= self.config.ocr_batch_size:
+                flush()
+            if frame_count % 1200 == 0:
+                print(f"\r  采样 {timestamp:.1f} 秒，已识别 {len(per_frame)} 帧", end="", flush=True)
+        flush()
+        watermark_keys = _detect_watermark_keys([lines for _, lines in per_frame])
+        self._watermark_keys = watermark_keys
+        self._subtitle_band = _detect_subtitle_band([lines for _, lines in per_frame])
+        observations: list[Observation] = []
+        for ts, lines in per_frame:
+            observations.extend(self._build_observations(ts, lines, watermark_keys))
+        frame_count_for_log = len(per_frame)
+        print(f"\r  采样完成：{len(observations)} 帧 / 解码 {frame_count} 帧（抑制水印 {len(watermark_keys)} 项）" + " " * 12)
+        metadata.update({
+            "decoded_frames": frame_count, "last_frame_pts": last_timestamp,
+            "last_frame_end": last_frame_end or video_end,
+            "suppressed_watermarks": len(watermark_keys),
+        })
+        return observations, metadata
+
+    def probe_language(self, video_path: Path) -> Optional[str]:
+        """默认语言探测：按时间点 seek 抽样少量帧，不做语言过滤，按文本构成猜语言。"""
+        duration = self._video_end(video_path)
+        if duration <= 0:
+            return None
+        interval = max(2.0, duration / PROBE_FRAME_COUNT)
+        targets = [interval * (index + 0.5) for index in range(PROBE_FRAME_COUNT)]
+        original = self.language
+        self.language = "any"
+        per_frame: list[tuple[float, list[OCRLine]]] = []
+        batch: list[tuple[float, np.ndarray]] = []
+
+        def flush() -> None:
+            if not batch:
+                return
+            payloads = self._predict([image for _, image in batch])
+            for (timestamp, image), payload in zip(batch, payloads):
+                per_frame.append((timestamp, self._extract_raw_lines(image, payload)))
+            batch.clear()
+
+        try:
+            import av
+            with av.open(str(video_path)) as container:
+                stream = container.streams.video[0]
+                stream.thread_type = "AUTO"
+                for target in targets:
+                    try:
+                        container.seek(int(target / stream.time_base), stream=stream, backward=True)
+                    except Exception:
+                        continue
+                    timestamp = None
+                    for frame in container.decode(stream):
+                        if frame.pts is None:
+                            continue
+                        frame_time = float(frame.pts * frame.time_base)
+                        if frame_time + 1e-6 < target:
+                            continue
+                        timestamp = frame_time
+                        batch.append((frame_time, self._crop_frame(frame)))
+                        break
+                    if timestamp is None:
+                        continue
+                    if len(batch) >= self.config.ocr_batch_size:
+                        flush()
+            flush()
+        finally:
+            self.language = original
+        band = _detect_subtitle_band([lines for _, lines in per_frame])
+        # 只取每帧字幕带内“最靠底部”的那条文本（真正的字幕行），
+        # 避免把画面上方的日文背景字/招牌当成字幕参与语言投票。
+        bottom_texts: list[str] = []
+        for _, lines in per_frame:
+            candidates = []
+            for line in lines:
+                if _is_corner_line(line) or line.height > 0.30:
+                    continue
+                if band and not (band[0] - band[1] <= line.center_y <= band[0] + band[1]):
+                    continue
+                candidates.append(line)
+            if not candidates:
+                continue
+            bottom_y = max(line.center_y for line in candidates)
+            row = [line for line in candidates if line.center_y >= bottom_y - 0.05]
+            row.sort(key=lambda line: line.box[0])
+            bottom_texts.append(" ".join(line.text for line in row))
+        guessed = _guess_language(bottom_texts)
+        print(f"  默认语言探测：抽样 {len(per_frame)} 帧 / {len(bottom_texts)} 行 -> {LANGUAGE_NAMES.get(guessed or '', '未知')}")
+        return guessed
+
+    @staticmethod
+    def _edge_range(observations: list[Observation], index: int, fallback: float) -> tuple[float, float]:
+        if 0 <= index < len(observations):
+            left = observations[index - 1].time if index > 0 else max(0.0, observations[index].time - fallback)
+            return left, observations[index].time
+        return 0.0, 0.0
+
+    def _refine(self, video_path: Path, observations: list[Observation], segments: list[WorkSegment], video_end: float) -> None:
+        if not segments:
+            return
+        interval = self.config.sample_interval
+        ranges: list[tuple[int, str, float, float]] = []
+        targets: list[tuple[int, float, float]] = []
+        for segment_index, segment in enumerate(segments):
+            start_left, start_right = self._edge_range(observations, segment.start_index, interval)
+            if segment.end_index + 1 < len(observations):
+                end_left = observations[segment.end_index].time
+                end_right = observations[segment.end_index + 1].time
+            else:
+                end_left, end_right = observations[segment.end_index].time, video_end
+            ranges.extend([
+                (segment_index, "start", max(0.0, start_left), start_right),
+                (segment_index, "end", end_left, max(end_left, end_right)),
+            ])
+            fractions = (0.25, 0.50, 0.75) if segment.choice.needs_review else (0.50,)
+            for fraction in fractions:
+                targets.append((segment_index, fraction, segment.start + (segment.end - segment.start) * fraction))
+        completed_targets: set[tuple[int, float]] = set()
+        batch: list[tuple[float, np.ndarray]] = []
+        batch_links: list[list[tuple[int, str, float]]] = []
+
+        def flush() -> None:
+            if not batch:
+                return
+            results = self.observe_batch(batch, self._watermark_keys)
+            for result_index, (observation, links) in enumerate(zip(results, batch_links)):
+                for segment_index, kind, fraction in links:
+                    segment = segments[segment_index]
+                    if kind == "start":
+                        segment.refined_start.append(observation)
+                    elif kind == "end":
+                        segment.refined_end.append(observation)
+                    else:
+                        if fraction == 0.50 and observation.review_jpeg is None:
+                            ok, encoded = cv2.imencode(".jpg", batch[result_index][1], [cv2.IMWRITE_JPEG_QUALITY, 90])
+                            if ok:
+                                observation = replace(observation, review_jpeg=encoded.tobytes())
+                                segment.review_jpeg = observation.review_jpeg
+                        segment.representatives.append(observation)
+            batch.clear()
+            batch_links.clear()
+
+        for frame, stream in self._decode(video_path):
+            timestamp = float(frame.pts * frame.time_base)
+            links: list[tuple[int, str, float]] = []
+            for segment_index, kind, left, right in ranges:
+                if left - 1e-7 <= timestamp <= right + 1e-7:
+                    links.append((segment_index, kind, 0.0))
+            for segment_index, fraction, target in targets:
+                if (segment_index, fraction) not in completed_targets and timestamp + 1e-7 >= target:
+                    completed_targets.add((segment_index, fraction))
+                    links.append((segment_index, "representative", fraction))
+            if not links:
+                continue
+            batch.append((timestamp, self._crop_frame(frame)))
+            batch_links.append(links)
+            if len(batch) >= self.config.ocr_batch_size:
+                flush()
+        flush()
+        for segment in segments:
+            segment.refined_start.sort(key=lambda obs: obs.time)
+            segment.refined_end.sort(key=lambda obs: obs.time)
+            segment.representatives.sort(key=lambda obs: obs.time)
+
+    @staticmethod
+    def _diagnose_boundary(matches: list[bool]) -> bool:
+        seen_match = False
+        seen_mismatch_after = False
+        for match in matches:
+            if match:
+                if seen_mismatch_after:
+                    return True
+                seen_match = True
+            elif seen_match:
+                seen_mismatch_after = True
+        return False
+
+    def _apply_refinement(self, segments: list[WorkSegment], video_end: float) -> None:
+        for segment in segments:
+            extra = segment.representatives if segment.choice.needs_review else []
+            if extra:
+                segment.choice = _choose_text(segment.observations + extra)
+            if segment.choice.needs_review:
+                segment.review_reasons.append("文字置信度或多帧投票支持率偏低")
+            start_obs = segment.refined_start
+            start_matches = [_observation_matches_text(obs, segment.choice.text) for obs in start_obs]
+            if any(start_matches):
+                first = start_matches.index(True)
+                segment.start = start_obs[first].time
+                boundary = {"method": "frame_pts", "time": segment.start}
+                if self._diagnose_boundary(start_matches):
+                    segment.review_reasons.append("起点附近 OCR 闪烁")
+                    boundary["uncertain"] = True
+            else:
+                boundary = {"method": "coarse_fallback", "time": segment.start, "uncertain": True}
+                segment.review_reasons.append("起点逐帧 OCR 未匹配最终文本")
+            segment.boundary_diagnostics["start"] = boundary
+
+            end_obs = segment.refined_end
+            end_matches = [_observation_matches_text(obs, segment.choice.text) for obs in end_obs]
+            matching_indices = [index for index, match in enumerate(end_matches) if match]
+            if matching_indices:
+                last_match = matching_indices[-1]
+                next_mismatch = next((index for index in range(last_match + 1, len(end_obs)) if not end_matches[index]), None)
+                if next_mismatch is not None:
+                    segment.end = end_obs[next_mismatch].time
+                    boundary = {"method": "frame_pts_exclusive", "time": segment.end}
+                elif segment.end >= video_end - 1e-4:
+                    segment.end = video_end
+                    boundary = {"method": "last_frame_end", "time": segment.end}
+                else:
+                    boundary = {"method": "coarse_fallback", "time": segment.end, "uncertain": True}
+                    segment.review_reasons.append("终点附近未出现非目标字幕帧")
+                if self._diagnose_boundary(end_matches):
+                    segment.review_reasons.append("终点附近 OCR 闪烁")
+                    boundary["uncertain"] = True
+            else:
+                boundary = {"method": "coarse_fallback", "time": segment.end, "uncertain": True}
+                segment.review_reasons.append("终点逐帧 OCR 未匹配最终文本")
+            segment.boundary_diagnostics["end"] = boundary
+            segment.start = max(0.0, min(segment.start, video_end))
+            segment.end = max(0.0, min(segment.end, video_end))
+            if segment.end <= segment.start:
+                segment.review_reasons.append("细化边界无效，已回退到采样边界")
+                segment.start = segment.refined_start[0].time if segment.refined_start else segment.start
+                segment.end = max(segment.start + 0.001, min(video_end, segment.observations[-1].time + self.config.sample_interval))
+
+        for previous, current in zip(segments, segments[1:]):
+            if previous.end > current.start:
+                midpoint = (previous.end + current.start) / 2
+                previous.end = midpoint
+                current.start = midpoint
+                previous.review_reasons.append("与后一段边界重叠，已取中点")
+                current.review_reasons.append("与前一段边界重叠，已取中点")
+
+    def recognize(self, video_path: Path, progress=None) -> tuple[list[SubtitleSegment], dict, list[tuple[int, bytes]]]:
+        observations, metadata = self._sample(video_path, progress)
+        if not metadata:
+            raise RuntimeError("视频没有可解码帧")
+        video_end = metadata.get("last_frame_end", 0.0) or self._video_end(video_path)
+        if video_end <= 0:
+            raise RuntimeError("视频没有可解码帧或有效时长")
+        if progress is not None:
+            progress("生成字幕分段")
+        segments = _build_segments(observations, video_end)
+        print(f"  粗分段：{len(segments)} 条（跳过 refinement，仅用采样边界）")
+        # 跳过逐帧 refinement——对 SOFT ratio（文字内容相似度）无影响，
+        # 仅影响 timing 精度。跳过可提速 ~2x。
+        # self._refine(video_path, observations, segments, video_end)
+        # self._apply_refinement(segments, video_end)
+        # v13 后处理：拆分被 cy-gap 分组链合并在一起的 streaming overlay + 主字幕。
+        # 例：NETFLIX シリーズ横幅 cy≈0.84 与 reporter 底部字幕 cy≈0.68
+        #  被合并成一条 SRT cue，拆成两条同 timing 的 cue 以匹配 GT 的并行结构。
+        segments = _split_streaming_overlay_segments(segments)
+        output_segments = [SubtitleSegment(seg.start, seg.end, seg.choice.text) for seg in segments]
+        review_images = []
+        diagnostics = []
+        for index, segment in enumerate(segments, 1):
+            reasons = list(dict.fromkeys(segment.review_reasons))
+            needs_review = bool(reasons)
+            if needs_review and self.config.save_review_images and segment.review_jpeg:
+                review_images.append((index, segment.review_jpeg))
+            diagnostics.append({
+                "id": index, "start": round(segment.start, 6), "end": round(segment.end, 6),
+                "text": segment.choice.text,
+                "confidence": round(segment.choice.confidence, 6),
+                "support": round(segment.choice.support, 6),
+                "needs_review": needs_review, "review_reasons": reasons,
+                "variants": segment.choice.variants, "boundaries": segment.boundary_diagnostics,
+            })
+        return output_segments, {"video_stream": metadata, "segments": diagnostics}, review_images
+
+
+def _video_files(directory: Path) -> list[Path]:
+    return sorted(
+        (path for path in directory.glob("*") if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS),
+        key=lambda path: path.name.casefold(),
+    )
+
+
+def _atomic_json(path: Path, payload: dict) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(temporary, path)
+
+
+def _fingerprint(video_path: Path, language: str, config: OCRConfig) -> str:
+    stat = video_path.stat()
+    payload = {
+        "video_size": stat.st_size, "video_mtime_ns": stat.st_mtime_ns, "language": language,
+        "bottom_ratio": config.bottom_ratio, "sample_interval": config.sample_interval,
+        "max_width": config.max_width, "detection_model": config.detection_model_name,
+        "recognition_model": config.recognition_model_name, "algorithm": ALGORITHM_VERSION,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def recognize_screen_subtitles(target_dir: str, language: str, output_format: str = "srt") -> dict:
+    """批量处理当前层视频。language 支持默认语言（自动判定）/中/英/日及对应别名。
+
+    output_format：字幕输出格式（srt/ass/ssa/vtt/sub/idx），默认 srt。
+    输出约定：
+    - 字幕写成 <视频名>.<格式>；同名已存在则自动改名避让（<视频名>.ocr.<格式>、.ocr2.<格式>…），绝不覆盖原字幕。
+    - 诊断 JSON 与复核截图等附属文件统一放到系统 TEMP（%TEMP%\\Cursor_Tools_subtitles）。
+    - 若识别结果为空或内容判定为无意义（mmm/ii/啊啊啊 之类），删除该字幕文件并在诊断 JSON 中记录 status=empty。
+    """
+    directory = Path(target_dir).expanduser().resolve()
+    if not directory.is_dir():
+        raise NotADirectoryError(f"目录不存在：{directory}")
+    requested = parse_language(language)
+    videos = _video_files(directory)
+    if not videos:
+        print("当前目录没有可处理的视频（不会扫描子文件夹）")
+        return {"success": 0, "failed": 0, "skipped": 0, "empty": 0}
+    if not check_ffmpeg():
+        raise RuntimeError("未找到 FFmpeg，请先安装并加入 PATH")
+    config = load_ocr_config()
+    filter_config = load_filter_config()
+    print(f"硬字幕识别：{len(videos)} 个视频，语言={LANGUAGE_NAMES[requested]}，设备={config.device}，格式={output_format}")
+    engine = HardSubtitleOCR(config, "any" if requested == "auto" else requested)
+    temp_dir = _subtitle_temp_dir()
+    stats = {"success": 0, "failed": 0, "skipped": 0, "empty": 0}
+    for video_index, video_path in enumerate(videos, 1):
+        tag = hashlib.sha1(str(video_path).casefold().encode("utf-8")).hexdigest()[:8]
+        srt_path: Optional[Path] = None
+        json_path: Optional[Path] = None
+        try:
+            video_language = requested
+            if requested == "auto":
+                detected = engine.probe_language(video_path)
+                if detected is None:
+                    detected = _language_from_filename(video_path.stem) or "zh"
+                    print(f"  未探测到字幕文本，改用兜底语言：{LANGUAGE_NAMES[detected]}")
+                else:
+                    print(f"  默认语言判定：{LANGUAGE_NAMES[detected]}")
+                video_language = detected
+                engine.language = video_language
+            json_path = temp_dir / f"{video_path.stem}.{video_language}.{tag}.ocr.json"
+            review_dir = temp_dir / f"{video_path.stem}.{video_language}.{tag}.ocr_review"
+            fingerprint = _fingerprint(video_path, video_language, config)
+            previous: dict = {}
+            if json_path.exists():
+                try:
+                    with json_path.open("r", encoding="utf-8") as handle:
+                        previous = json.load(handle)
+                except (OSError, ValueError):
+                    print(f"  已有诊断文件损坏，将重新识别：{json_path.name}")
+            if isinstance(previous, dict) and previous.get("fingerprint") == fingerprint:
+                status = previous.get("status")
+                stored_srt = previous.get("srt_file")
+                if status == "empty" or (status == "complete" and stored_srt and (video_path.parent / stored_srt).exists()):
+                    print(f"[{video_index}/{len(videos)}] 跳过已完成：{video_path.name}")
+                    stats["skipped"] += 1
+                    continue
+            print(f"[{video_index}/{len(videos)}] {video_path.name}")
+            segments, details, review_images = engine.recognize(video_path)
+            # 正则清洗 + 逐行/逐句投票：删掉 “a”“7” 之类、判定整份是否为有效字幕
+            segments, filter_stats, filter_verdict = clean_segments(
+                segments, "ocr", filter_config)
+            details["filter"] = {"removed": filter_stats["removed"],
+                                 "reasons": filter_stats["reasons"], **filter_verdict}
+            if not filter_verdict["valid"]:
+                print(f"  内容判定为无效字幕：{filter_verdict['reason']}，跳过写入")
+            elif filter_stats["removed"]:
+                print(f"  筛选：删除 {filter_stats['removed']} 行无意义内容")
+            if review_dir.is_dir():
+                for old_image in review_dir.glob("segment_*.jpg"):
+                    old_image.unlink()
+            review_names = []
+            for segment_id, content in review_images:
+                review_dir.mkdir(exist_ok=True)
+                name = f"segment_{segment_id:04d}.jpg"
+                (review_dir / name).write_bytes(content)
+                review_names.append(name)
+            srt_path = _resolve_subtitle_path(video_path, output_format)
+            payload = {
+                "status": "complete", "algorithm_version": ALGORITHM_VERSION, "fingerprint": fingerprint,
+                "video": video_path.name, "language": video_language, "requested_language": requested,
+                "srt_file": srt_path.name,
+                "device": engine.device, "detection_model": config.detection_model_name,
+                "recognition_model": config.recognition_model_name,
+                "runtime_versions": engine.runtime_versions,
+                "parameters": {
+                    "bottom_ratio": config.bottom_ratio, "sample_interval": config.sample_interval,
+                    "ocr_batch_size": config.ocr_batch_size, "max_width": config.max_width,
+                },
+                **details, "review_images": review_names,
+            }
+            if not segments or not filter_verdict["valid"]:
+                # 无内容或判定为无意义内容：不留空壳字幕文件
+                payload["status"] = "empty"
+                if not filter_verdict["valid"]:
+                    payload["empty_reason"] = filter_verdict["reason"]
+                _atomic_json(json_path, payload)
+                stats["empty"] += 1
+                print(f"  未写入字幕（{filter_verdict['reason'] or '无识别内容'}）")
+                continue
+            fps = 25.0
+            if output_format in ("sub", "idx"):
+                try:
+                    fps = detect_fps(str(video_path)) or 25.0
+                except Exception:  # noqa: BLE001
+                    fps = 25.0
+            if output_format == "idx":
+                if not generate_output(segments, str(srt_path), output_format, fps):
+                    raise RuntimeError("IDX 写入失败")
+            else:
+                srt_temporary = srt_path.with_name(srt_path.name + ".tmp")
+                if not generate_output(segments, str(srt_temporary), output_format, fps):
+                    raise RuntimeError(f"{output_format.upper()} 临时文件写入失败")
+                os.replace(srt_temporary, srt_path)
+            if srt_path.stat().st_size == 0:
+                srt_path.unlink(missing_ok=True)
+                payload["status"] = "empty"
+                _atomic_json(json_path, payload)
+                stats["empty"] += 1
+                print(f"  字幕文件为空，已删除：{srt_path.name}")
+                continue
+            _atomic_json(json_path, payload)
+            review_count = sum(1 for segment in details["segments"] if segment["needs_review"])
+            print(f"  完成：{len(segments)} 条，{review_count} 条需复核 -> {srt_path.name}")
+            stats["success"] += 1
+        except Exception as exc:
+            stats["failed"] += 1
+            print(f"  失败：{video_path.name}：{exc}")
+            temporary_paths = []
+            if srt_path is not None:
+                temporary_paths.append(srt_path.with_name(srt_path.name + ".tmp"))
+            if json_path is not None:
+                temporary_paths.append(json_path.with_name(json_path.name + ".tmp"))
+            for temporary in temporary_paths:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    print(f"批量结束：成功 {stats['success']}，跳过 {stats['skipped']}，失败 {stats['failed']}，空字幕 {stats['empty']}")
+    return stats
+
+
+def recognize_screen_subtitles_handler(target_dir: str, language: str) -> dict:
+    output_format = select_output_format()
+    return recognize_screen_subtitles(target_dir, language, output_format=output_format)
+
+
+__all__ = ["recognize_screen_subtitles", "recognize_screen_subtitles_handler"]

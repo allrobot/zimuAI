@@ -1,0 +1,3 @@
+# 开发/打包机依赖（GUI 本身只用标准库 tkinter）
+# 建议在 Python 3.11 环境（如 Anaconda base）中安装
+pyinstaller

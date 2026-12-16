@@ -1,0 +1,10 @@
+# 画面识别（OCR）运行时依赖，Python 3.11
+# paddlepaddle-gpu 不在 PyPI，需要先单独从 Paddle 官方渠道安装：
+#   老卡（算力 < 10，CUDA 12.6）：
+#     pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
+#   新卡（算力 >= 10，如 RTX 50 系，CUDA 12.9）：
+#     pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+paddleocr==3.7.0
+paddlex==3.7.2
+# 固定 16.1.0：新版 av 与部分视频解码接口不兼容
+av==16.1.0

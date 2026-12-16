@@ -1,0 +1,27 @@
+# 构建产物与运行时产物
+dist/
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.spec
+app_config.json
+test_output.txt
+
+# 模型、FFmpeg、便携运行时（体积大，按 README 下载/生成）
+models/
+bin/
+runtime/
+zimu/bin/
+zimu/models/
+zimu/runtime_ocr/
+zimu/runtime_ocr129/
+zimu/runtime_asr/
+zimu/dist/
+
+# 其它
+.venv/
+venv/
+.idea/
+.vscode/

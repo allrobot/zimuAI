@@ -1,0 +1,135 @@
+# -*- coding: utf-8 -*-
+"""构建 AI 字幕工作台（可分发到任意 Windows 电脑，目标机无需安装 Python/模型/ffmpeg）。
+
+用法： python build_exe.py
+产物： dist\\SubtitleStudio\\ 整个文件夹拷给用户即可（建议压缩成 zip）。
+
+目录结构：
+    SubtitleStudio.exe          界面
+    worker_ocr.py / worker_asr.py
+    tools\\                     识别引擎
+    runtime_ocr\\python.exe    内置 OCR 运行时（paddle，CUDA 12.6，适配绝大多数 N 卡）
+    runtime_ocr129\\python.exe 内置 OCR 运行时（CUDA 12.9，适配 sm_100/120 新卡）
+    runtime_asr\\python.exe    内置 ASR 运行时（faster-whisper）
+    models\\hardsub_ocr\\        OCR 模型
+    models\\whisper\\            Whisper 模型
+    bin\\ffmpeg.exe             ffmpeg
+    config.ini
+"""
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROJECT = HERE.parent
+DIST = HERE / "dist"
+STAGE = DIST / "_app"
+OUT = DIST / "SubtitleStudio"
+FFMPEG_BIN = Path(r"C:\Tools\Video_Tools\ffmpeg_Tools\ffmpeg-2026-06-26-git-d66e84695b-full_build\bin")
+WHISPER_CACHE = Path.home() / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-large-v3"
+
+
+def run(command: list[str]) -> None:
+    print(">", " ".join(command), flush=True)
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        raise SystemExit(f"[错误] 命令失败（{result.returncode}）：{command[0]}")
+
+
+def copy_tree(source: Path, target: Path) -> None:
+    if target.is_dir():
+        shutil.rmtree(target)
+    shutil.copytree(source, target)
+
+
+def main() -> None:
+    print("[1/5] PyInstaller 打包界面（暂存到 dist\\_app）…")
+    run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
+         "--onedir", "--name", "SubtitleStudio", "--distpath", str(STAGE),
+         "--workpath", str(HERE / "build"), "--specpath", str(HERE),
+         str(HERE / "subtitle_studio.py")])
+    staged = STAGE / "SubtitleStudio"
+    if not (staged / "SubtitleStudio.exe").is_file():
+        raise SystemExit(f"[错误] 未生成 {staged}")
+
+    print("[2/5] 同步界面程序到 dist\\SubtitleStudio …")
+    OUT.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(staged / "SubtitleStudio.exe", OUT / "SubtitleStudio.exe")
+    copy_tree(staged / "_internal", OUT / "_internal")
+    for name in ("worker_ocr.py", "worker_asr.py"):
+        shutil.copy2(HERE / name, OUT / name)
+    readme = HERE / "使用说明.txt"
+    if readme.is_file():
+        shutil.copy2(readme, OUT / "使用说明.txt")
+    tools_out = OUT / "tools"
+    tools_out.mkdir(exist_ok=True)
+    for name in ("__init__.py", "hardsub_ocr.py", "subtitle_tools.py", "subtitle_filter.py"):
+        shutil.copy2(PROJECT / "tools" / name, tools_out / name)
+    shutil.copy2(PROJECT / "config.ini", OUT / "config.ini")
+
+    # Anaconda 的 tcl/tk 与 libffi DLL 不在标准搜索路径，PyInstaller 会漏打包，需要手动补齐
+    internal = OUT / "_internal"
+    dll_roots = [Path(sys.base_prefix) / "DLLs", Path(sys.base_prefix) / "Library" / "bin"]
+    for name in ("tcl86t.dll", "tk86t.dll", "zlib1.dll", "tcl90t.dll", "tk90t.dll",
+                 "ffi-7.dll", "ffi-8.dll", "ffi.dll",
+                 # VC++ 运行库：干净系统（未装 VC redist）也能启动 exe 与界面
+                 "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+                 "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
+                 "concrt140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+                 "vccorlib140.dll", "vcamp140.dll"):
+        if (internal / name).exists():
+            continue
+        for root in dll_roots:
+            source = root / name
+            if source.is_file():
+                shutil.copy2(source, internal / name)
+                break
+
+    print("[3/5] 复制 ffmpeg / ffprobe …")
+    bin_out = OUT / "bin"
+    bin_out.mkdir(exist_ok=True)
+    for name in ("ffmpeg.exe", "ffprobe.exe"):
+        source = FFMPEG_BIN / name
+        if source.is_file():
+            shutil.copy2(source, bin_out / name)
+        else:
+            print(f"  [警告] 找不到 {source}")
+
+    print("[4/5] 复制模型（OCR + Whisper，首次约 3 GB）…")
+    model_src = PROJECT / "models" / "hardsub_ocr" / "official_models"
+    model_dst = OUT / "models" / "hardsub_ocr" / "official_models"
+    if model_src.is_dir() and not model_dst.is_dir():
+        shutil.copytree(model_src, model_dst)
+    whisper_dst = OUT / "models" / "whisper" / "faster-whisper-large-v3"
+    if not (whisper_dst / "model.bin").is_file() and WHISPER_CACHE.is_dir():
+        snapshots = sorted((WHISPER_CACHE / "snapshots").iterdir(), reverse=True)
+        for snapshot in snapshots:
+            if (snapshot / "model.bin").is_file():
+                copy_tree(snapshot, whisper_dst)
+                # 快照里的符号链接文件在 Windows 上是普通文件，直接复制即可
+                break
+        if not (whisper_dst / "model.bin").is_file():
+            print("  [警告] 未找到 Whisper 模型缓存，语音识别将需要联网下载")
+    elif not whisper_dst.is_dir():
+        print("  [警告] 未找到 Whisper 模型缓存")
+
+    print("[5/5] 检查便携运行时 …")
+    missing = [name for name in ("runtime_ocr", "runtime_ocr129", "runtime_asr")
+               if not (OUT / name / "python.exe").is_file()]
+    if missing:
+        print(f"  [警告] 缺少 {missing}，请先运行 python build_portable_envs.py")
+    else:
+        print("  内置运行时齐全（老卡 CUDA 12.6 / 新卡 CUDA 12.9 / 语音，目标机器无需安装 Python）")
+
+    config = OUT / "app_config.json"
+    if config.is_file():
+        config.unlink()
+
+    size = sum(path.stat().st_size for path in OUT.rglob("*") if path.is_file())
+    print(f"\n构建完成：{OUT / 'SubtitleStudio.exe'}（总计 {size / 1024 ** 3:.1f} GB）")
+
+
+if __name__ == "__main__":
+    main()
