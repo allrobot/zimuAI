@@ -10,9 +10,9 @@
     tools\\                     识别引擎
     runtime_ocr\\python.exe    内置 OCR 运行时（paddle，CUDA 12.6，适配绝大多数 N 卡）
     runtime_ocr129\\python.exe 内置 OCR 运行时（CUDA 12.9，适配 sm_100/120 新卡）
-    runtime_asr\\python.exe    内置 ASR 运行时（faster-whisper）
-    models\\hardsub_ocr\\        OCR 模型
-    models\\whisper\\            Whisper 模型
+    runtime_asr\\python.exe    内置 ASR 运行时（faster-whisper + transformers/torch）
+    models\\ocr\\<模型>\\       画面模型（每个文件夹含 det/rec）
+    models\\asr\\<模型>\\       语音模型（Whisper 含 model.bin；Parakeet 含 model.safetensors）
     bin\\ffmpeg.exe             ffmpeg
     config.ini
 """
@@ -97,23 +97,39 @@ def main() -> None:
         else:
             print(f"  [警告] 找不到 {source}")
 
-    print("[4/5] 复制模型（OCR + Whisper，首次约 3 GB）…")
-    model_src = PROJECT / "models" / "hardsub_ocr" / "official_models"
-    model_dst = OUT / "models" / "hardsub_ocr" / "official_models"
-    if model_src.is_dir() and not model_dst.is_dir():
-        shutil.copytree(model_src, model_dst)
-    whisper_dst = OUT / "models" / "whisper" / "faster-whisper-large-v3"
+    print("[4/5] 复制模型（画面 models/ocr + 语音 models/asr，首次约 6 GB）…")
+    # 旧版目录 models/hardsub_ocr、models/whisper 已被 models/ocr、models/asr 取代，清理避免重复体积
+    for obsolete in ("hardsub_ocr", "whisper"):
+        old = OUT / "models" / obsolete
+        if old.is_dir():
+            shutil.rmtree(old)
+            print(f"  已清理旧模型目录：{old.relative_to(OUT)}")
+    for kind in ("ocr", "asr"):
+        source_root = PROJECT / "models" / kind
+        target_root = OUT / "models" / kind
+        if not source_root.is_dir():
+            print(f"  [警告] 未找到 {source_root}，请按 README 下载模型后再打包")
+            continue
+        target_root.mkdir(parents=True, exist_ok=True)
+        for model in sorted(source_root.iterdir()):
+            if not model.is_dir():
+                continue
+            destination = target_root / model.name
+            if destination.is_dir() and any(destination.iterdir()):
+                print(f"  已有模型，跳过：{kind}/{model.name}")
+                continue
+            copy_tree(model, destination)
+            print(f"  已复制模型：{kind}/{model.name}")
+    # 旧版兼容：若源码目录没有 Whisper 模型，则尝试从 HuggingFace 缓存补齐
+    whisper_dst = OUT / "models" / "asr" / "faster-whisper-large-v3"
     if not (whisper_dst / "model.bin").is_file() and WHISPER_CACHE.is_dir():
         snapshots = sorted((WHISPER_CACHE / "snapshots").iterdir(), reverse=True)
         for snapshot in snapshots:
             if (snapshot / "model.bin").is_file():
                 copy_tree(snapshot, whisper_dst)
-                # 快照里的符号链接文件在 Windows 上是普通文件，直接复制即可
                 break
         if not (whisper_dst / "model.bin").is_file():
-            print("  [警告] 未找到 Whisper 模型缓存，语音识别将需要联网下载")
-    elif not whisper_dst.is_dir():
-        print("  [警告] 未找到 Whisper 模型缓存")
+            print("  [警告] 未找到 Whisper 模型，语音识别将需要联网下载")
 
     print("[5/5] 检查便携运行时 …")
     missing = [name for name in ("runtime_ocr", "runtime_ocr129", "runtime_asr")

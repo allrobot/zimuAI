@@ -150,6 +150,7 @@ def main() -> int:
     parser.add_argument("--lang", default="auto")
     parser.add_argument("--ffmpeg", default="")
     parser.add_argument("--app-root", default="")
+    parser.add_argument("--model", default="", help="画面模型文件夹（含 det/rec 子目录）")
     parser.add_argument("--format", default="srt",
                         choices=["srt", "ass", "ssa", "vtt", "sub", "idx"])
     args = parser.parse_args()
@@ -186,11 +187,26 @@ def main() -> int:
     try:
         requested = parse_language(args.lang)
         config = load_ocr_config()
+        if args.model:
+            model_dir = Path(args.model)
+            det = model_dir / "det"
+            rec = model_dir / "rec"
+            if not (model_dir.is_dir() and det.is_dir() and rec.is_dir()):
+                emit(event="error", index=-1,
+                     message=f"画面模型文件夹无效（需要包含 det/ 与 rec/）：{model_dir}")
+                return 2
+            config.model_dir = str(model_dir)
+            config.models_root = str(model_dir)
+            # 显式指定了模型目录，不再回退到 config.ini 里可能存在的单个 det/rec 路径
+            config.detection_model_dir = ""
+            config.recognition_model_dir = ""
         engine = HardSubtitleOCR(config, "any" if requested == "auto" else requested)
         temp_dir = _subtitle_temp_dir()
     except Exception as exc:  # noqa: BLE001
         emit(event="error", index=-1, message=f"初始化识别引擎失败：{exc}")
         return 2
+    emit(event="info", index=-1,
+         message=f"模型：{config.model_dir or config.detection_model_name}")
     emit(event="info", index=-1,
          message=getattr(engine, "device_note", "") or f"设备：{getattr(engine, 'device_label', engine.device)}")
     from tools.subtitle_filter import load_filter_config

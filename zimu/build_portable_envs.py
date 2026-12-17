@@ -4,7 +4,7 @@
 在 dist\\SubtitleStudio 下生成：
     runtime_ocr\\python.exe     —— Python 3.11 + paddlepaddle-gpu 3.3.0（CUDA 12.6）
     runtime_ocr129\\python.exe  —— Python 3.11 + paddlepaddle-gpu 3.3.0（CUDA 12.9，适配 sm_100/120 新卡）
-    runtime_asr\\python.exe     —— Python 3.13 + faster-whisper 1.2.1
+    runtime_asr\\python.exe     —— Python 3.13 + faster-whisper 1.2.1 + transformers 5.27.1 / torch 2.15.0（Parakeet）
 
 CUDA 12.6 覆盖较老的 N 卡（驱动要求较低），CUDA 12.9 覆盖 Blackwell 等新卡；
 界面按显卡算力自动选择用哪个 OCR 运行时。
@@ -55,11 +55,16 @@ def main() -> None:
     asr_python = str(asr_env / "python.exe")
     if subprocess.run([asr_python, "-c", "import faster_whisper"], capture_output=True).returncode != 0:
         # av 固定 16.1.0：faster-whisper 1.2.1 调用了 av 17+ 已移除的 metadata_errors 参数
-        # huggingface_hub 固定 1.15.0：2.x 与 faster-whisper 不兼容
+        # huggingface_hub 先装 1.15.0，随后安装 transformers 会自动升级（实测 2.7.0 下本地模型识别正常）
         run([asr_python, "-m", "pip", "install", "--no-warn-script-location",
              "faster-whisper==1.2.1", "av==16.1.0", "huggingface_hub==1.15.0", "-i", PYPI])
         run([asr_python, "-m", "pip", "install", "--no-warn-script-location",
              "nvidia-cublas-cu12==12.6.4.1", "nvidia-cudnn-cu12==9.5.1.17", "-i", PYPI])
+    if subprocess.run([asr_python, "-c", "import torch, transformers"], capture_output=True).returncode != 0:
+        # Parakeet 语音模型（nvidia/parakeet-tdt-0.6b-v3 等）依赖 transformers + torch；
+        # PyPI 的 Windows torch 是 CPU 版（约 121 MB 轮子），GPU 机器也能跑，只是比 CUDA 版慢
+        run([asr_python, "-m", "pip", "install", "--no-warn-script-location",
+             "transformers==5.27.1", "torch==2.15.0", "-i", PYPI])
 
     print("\n便携运行时就绪：")
     print(" ", ocr_env, "（CUDA 12.6）")

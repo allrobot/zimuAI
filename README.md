@@ -1,12 +1,14 @@
 # zimuAI — AI 字幕工作台
 
-Windows 桌面字幕生成工具：识别视频画面里的**硬字幕**（PaddleOCR）或**语音**（faster-whisper large-v3），输出 `srt / ass / ssa / vtt / sub / idx` 字幕，并可打包成“解压即用”的免安装版本（目标电脑无需 Python、CUDA、ffmpeg、模型）。
+Windows 桌面字幕生成工具：识别视频画面里的**硬字幕**（PaddleOCR）或**语音**（faster-whisper large-v3 / NVIDIA Parakeet TDT 0.6B v3），输出 `srt / ass / ssa / vtt / sub / idx` 字幕，并可打包成“解压即用”的免安装版本（目标电脑无需 Python、CUDA、ffmpeg、模型）。
 
 ---
 
 ## 一、功能概览
 
 - **双选项卡**：画面识别（OCR）、语音识别（ASR），共用同一块 GPU，同一时间只允许一个任务运行。
+- **模型下拉框**：两个选项卡各有“模型”下拉框，分别列出 `models/ocr/` 与 `models/asr/` 下的模型文件夹（画面模型需含 `det/`、`rec/`；语音模型支持 Whisper 的 `model.bin` 与 Parakeet 的 `model.safetensors`），选择会被记住；放入新的模型文件夹并重启程序即可切换。
+- **语音模型**：默认 `faster-whisper-large-v3`（支持中文/日语/英语等）；另内置 `parakeet-tdt-0.6b-v3`（英文等欧洲语言，**不支持中文/日语**，强制中文/日语会直接报错提示）。
 - **批量处理**：视频/文件夹拖入窗口，整批只加载一次模型；已有字幕（`.srt/.ass/.ssa/.vtt/.sub/.idx/.sup/.smi`）自动跳过。
 - **界面**：中文，tkinter；禁止手动缩放窗口，宽度固定、高度随当前页行数变化，启动居中，跟随 Windows 系统 DPI（125%/150%/200%）。
 - **操作**：拖拽、右键菜单（重跑此视频 / 重跑所有失败项 / 打开字幕所在位置 / 复制失败原因 / 从列表移除）、多选（Ctrl/Shift）、`Ctrl+A` 全选、`Delete` 移除、清空列表、记住上次目录。
@@ -46,7 +48,13 @@ zimuAI/
 ```
 
 > `tools/` 必须与 `zimu/` 同级（源码运行与打包脚本都按 `zimu/../tools` 查找）。
-> 模型（`models/`）、ffmpeg（`bin/`）、便携运行时（`runtime_*`）、`dist/`、`build/` 均未入库，按下面步骤生成/下载。
+> 模型、ffmpeg、便携运行时、`dist/`、`build/` 均未入库，按下面步骤生成/下载：
+>
+> ```
+> models/
+> ├─ ocr/<画面模型名>/det、rec      画面识别模型（如 PP-OCRv6_medium）
+> └─ asr/<语音模型名>/              语音识别模型（faster-whisper-large-v3、parakeet-tdt-0.6b-v3）
+> ```
 
 ---
 
@@ -59,7 +67,7 @@ zimuAI/
 | 开发 Python | 打包机建议 Anaconda + Python 3.11（带 tkinter、PyInstaller）；OCR 运行时用 Python 3.11；ASR 运行时用 Python 3.13 |
 | conda | 仅构建便携运行时需要（`conda create -p ...`）；也可用 miniconda/mamba 等价命令 |
 | FFmpeg | 源码运行需要 `ffmpeg.exe` 与 `ffprobe.exe`（放 `zimu/bin/` 或加入 PATH）；打包时从 `build_exe.py` 的 `FFMPEG_BIN` 复制 |
-| 网络 | 首次下载 pip 包（约 6 GB）与模型（约 3 GB）；模型建议用 `hf-mirror.com` 镜像 |
+| 网络 | 首次下载 pip 包（约 7 GB）与模型（约 6 GB）；模型建议用 `hf-mirror.com` 镜像 |
 
 ---
 
@@ -86,7 +94,7 @@ conda create -p .\runtime\ocr126 python=3.11 -y
 新显卡（算力 >= 10，如 RTX 50 系 / sm_120，CUDA 12.9）：把上面的 `cu126` 换成 `cu129`，`runtime\ocr126` 换成 `runtime\ocr129`。
 > 注意：Paddle 官方 `cu128` 渠道只有 Linux 轮子，Windows 上用 `cu129` 承载 sm_100/120 内核。`runtime_ocr129` 必须保留自己的 cuDNN 9.9 / cuBLAS 12.9（例如 `pip install nvidia-cudnn-cu12==9.9.* nvidia-cublas-cu12==12.9.*`，具体与 Paddle cu129 轮子匹配），不能复用 12.6 的库。
 
-### 2. 准备 ASR 运行时（Python 3.13，faster-whisper）
+### 2. 准备 ASR 运行时（Python 3.13，faster-whisper + transformers/torch）
 
 ```powershell
 conda create -p .\runtime\asr313 python=3.13 -y
@@ -94,31 +102,71 @@ conda create -p .\runtime\asr313 python=3.13 -y
     -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
-> OCR 与 ASR 必须用两个独立环境：Paddle 与 ctranslate2 的 CUDA 库会冲突。
+> OCR 与 ASR 必须用两个独立环境：Paddle 与 ctranslate2/torch 的 CUDA 库会冲突。
+> Python 3.13 可同时安装 `faster-whisper==1.2.1`（Whisper 模型）与 `transformers==5.27.1` + `torch==2.15.0`（Parakeet 模型）。
 
 ### 3. 下载模型
+
+模型统一放在项目根的 `models/ocr/`（画面）与 `models/asr/`（语音）下，每个模型一个文件夹；
+界面“模型”下拉框会自动列出这些文件夹。
 
 **OCR 模型**（`PP-OCRv6_medium_det`、`PP-OCRv6_medium_rec`，来自 hf-mirror 镜像的 `PaddlePaddle/*` 仓库）：
 
 ```powershell
 $env:HF_ENDPOINT = "https://hf-mirror.com"
 pip install -U "huggingface_hub[cli]"
-huggingface-cli download PaddlePaddle/PP-OCRv6_medium_det --local-dir models/hardsub_ocr/official_models/PP-OCRv6_medium_det
-huggingface-cli download PaddlePaddle/PP-OCRv6_medium_rec --local-dir models/hardsub_ocr/official_models/PP-OCRv6_medium_rec
+huggingface-cli download PaddlePaddle/PP-OCRv6_medium_det --local-dir models/ocr/PP-OCRv6_medium/det
+huggingface-cli download PaddlePaddle/PP-OCRv6_medium_rec --local-dir models/ocr/PP-OCRv6_medium/rec
 ```
 
-目录里实际需要 `inference.pdiparams`、`inference.json`、`inference.yml`（可选 `README.md`）。
-也可以不手动下载：直接运行识别程序，`hardsub_ocr.py` 已内置 `HF_ENDPOINT=https://hf-mirror.com/` 与 `PADDLE_PDX_CACHE_HOME=models/hardsub_ocr`，会自动拉到同一位置。
+目录里实际需要 `inference.pdiparams`、`inference.json`、`inference.yml`（可选 `README.md`），结构为：
+
+```
+models/ocr/PP-OCRv6_medium/
+├─ det/   inference.pdiparams + inference.json + inference.yml
+└─ rec/   inference.pdiparams + inference.json + inference.yml
+```
+
+`config.ini` 中 `[hardsub_ocr]` 默认 `models_root=models/ocr`、`model_dir=models/ocr/PP-OCRv6_medium`。
+也可以在模型文件夹里放一个 `model.json`（`{"detection_model_name": "...", "recognition_model_name": "..."}`）指定 PaddleOCR 模型名。
 
 **Whisper large-v3 模型**：
 
 ```powershell
 $env:HF_ENDPOINT = "https://hf-mirror.com"
-huggingface-cli download Systran/faster-whisper-large-v3 --local-dir models/whisper/faster-whisper-large-v3
+huggingface-cli download Systran/faster-whisper-large-v3 --local-dir models/asr/faster-whisper-large-v3
 ```
 
 需要的文件：`model.bin`、`config.json`、`tokenizer.json`、`vocabulary.json`（或 `vocabulary.txt`）等。
 `worker_asr.py` 也会自动查找 Hugging Face 缓存 `~/.cache/huggingface/hub/models--Systran--faster-whisper-large-v3/snapshots/*`。
+
+**Parakeet 模型**（`nvidia/parakeet-tdt-0.6b-v3`，来自 `hf-mirror.com`，约 2.5 GB）：
+
+`snapshot_download` 在部分网络环境下会报 `LocalEntryNotFoundError`，可直接用 curl 下载：
+
+```powershell
+$base = "https://hf-mirror.com/nvidia/parakeet-tdt-0.6b-v3/resolve/main"
+$dst = "models/asr/parakeet-tdt-0.6b-v3"
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+foreach ($f in "config.json", "generation_config.json", "processor_config.json", "tokenizer_config.json", "tokenizer.json", "model.safetensors") {
+    curl.exe -L --retry 5 -o "$dst/$f" "$base/$f"
+}
+```
+
+目录结构（`model.safetensors` 约 2.4 GB）：
+
+```
+models/asr/parakeet-tdt-0.6b-v3/
+├─ config.json              model_type=parakeet_tdt, architectures=["ParakeetForTDT"]
+├─ processor_config.json
+├─ tokenizer.json / tokenizer_config.json
+├─ generation_config.json
+└─ model.safetensors
+```
+
+`worker_asr.py` 按文件夹内容自动识别引擎：有 `model.bin` → faster-whisper；`config.json` 含 `parakeet` 或只有 `model.safetensors` → transformers（`AutoProcessor` + `AutoModelForTDT`）。
+Parakeet v3 支持 25 种欧洲语言（英语、法语、德语、西班牙语等），**不支持中文/日语**；界面选“中文/日语”并搭配 Parakeet 时会直接提示切换模型。
+`--lang auto`（默认语言）时 Parakeet 按模型自身语言能力识别，非欧洲语言可能识别为空或少量误识别，中文/日语视频请使用 Whisper。
 
 ### 4. 准备 FFmpeg
 
@@ -159,15 +207,17 @@ python zimu\build_exe.py
 python zimu\make_portable_zip.py
 ```
 
-**打包前必须按本机情况修改 `zimu/build_exe.py` 顶部的两个常量：**
+**打包前必须按本机情况修改 `zimu/build_exe.py` 顶部的常量：**
 
 ```python
 FFMPEG_BIN = Path(r"C:\Tools\Video_Tools\...\bin")  # 含 ffmpeg.exe 与 ffprobe.exe 的目录
-WHISPER_CACHE = Path.home() / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-large-v3"
+WHISPER_CACHE = Path.home() / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-large-v3"  # 可选：源码没放 Whisper 模型时的兜底
 ```
 
 其它路径约定：
-- OCR 模型：<repo>/models/hardsub_ocr/official_models/（`build_exe.py` 复制到 `dist/SubtitleStudio/models/hardsub_ocr/official_models/`）
+- 画面模型：`<repo>/models/ocr/<模型名>/`（`build_exe.py` 复制到 `dist/SubtitleStudio/models/ocr/`）
+- 语音模型：`<repo>/models/asr/<模型名>/`（复制到 `dist/SubtitleStudio/models/asr/`，可同时包含 Whisper 与 Parakeet）
+- 旧版目录 `models/hardsub_ocr`、`models/whisper` 会在打包时自动清理，避免重复占用体积
 - 配置：根目录 `config.ini` 会复制到 `dist/SubtitleStudio/config.ini`
 - `build_portable_envs.py` 末尾的 `prune()` 会裁掉 OCR 用不到的 `nvidia/cufft|cusolver|cusparse|curand`、删除 `runtime_asr` 的 nvidia 副本（由 `worker_asr.py` 复用 `runtime_ocr` 的库），并移除 `pip`、`hf_xet`。
 
@@ -181,9 +231,9 @@ SubtitleStudio/
 ├─ tools/                     hardsub_ocr.py / subtitle_tools.py / subtitle_filter.py / __init__.py
 ├─ runtime_ocr/               Python 3.11 + PaddleOCR（CUDA 12.6）
 ├─ runtime_ocr129/            Python 3.11 + PaddleOCR（CUDA 12.9，新卡）
-├─ runtime_asr/               Python 3.13 + faster-whisper
-├─ models/hardsub_ocr/        OCR 模型
-├─ models/whisper/            Whisper large-v3 模型
+├─ runtime_asr/               Python 3.13 + faster-whisper + transformers/torch（Parakeet）
+├─ models/ocr/<模型名>/       PP-OCRv6_medium（det/ + rec/）
+├─ models/asr/<模型名>/       faster-whisper-large-v3、parakeet-tdt-0.6b-v3
 ├─ bin/ffmpeg.exe, ffprobe.exe
 ├─ config.ini
 └─ 使用说明.txt
@@ -210,10 +260,12 @@ SubtitleStudio/
 
 | 包 | 版本 | 备注 |
 |---|---|---|
-| faster-whisper | 1.2.1 | |
+| faster-whisper | 1.2.1 | Whisper 模型（large-v3 等） |
 | ctranslate2 | 4.9.2 | 由 faster-whisper 拉取 |
 | av | 16.1.0 | **固定 16.1.0**，av 17+ 移除 `metadata_errors` 参数会直接报错 |
-| huggingface_hub | 1.15.0 | **固定 1.15.0**，2.x 与 faster-whisper 1.2.1 不兼容 |
+| transformers | 5.27.1 | Parakeet 模型（`AutoModelForTDT` / `ParakeetForTDT`） |
+| torch | 2.15.0 | PyPI Windows 轮子为 CPU 版（约 121 MB），用于 Parakeet 推理 |
+| huggingface_hub | 2.7.0 | 先装 1.15.0，安装 transformers 后自动升级到 2.7.0；本地模型路径下 faster-whisper 1.2.1 实测正常 |
 | nvidia-cublas-cu12 | 12.6.4.1 | 若运行时复用 `runtime_ocr` 的库，可移除本环境副本 |
 | nvidia-cudnn-cu12 | 9.5.1.17 | 同上 |
 
@@ -223,7 +275,8 @@ SubtitleStudio/
 
 ### 版本坑（重要）
 
-1. `faster-whisper 1.2.1` 只能配 `av==16.1.0` 与 `huggingface_hub==1.15.0`。
+1. `faster-whisper 1.2.1` 只能配 `av==16.1.0`；`huggingface_hub` 1.15.0 可满足 faster-whisper，但安装
+   `transformers==5.27.1` 会升级到 2.7.0（本地模型目录识别不受影响，已验证 Whisper 与 Parakeet 均正常）。
 2. Windows 的 Paddle GPU 轮子只有 `cu126` / `cu129` 渠道（`cu128` 无 Windows 版）。
 3. 新卡（算力 >= 10）的 OCR 运行时必须用自己配套的 cuDNN 9.9 / cuBLAS 12.9；混用 12.6 的库会推理报内核错误并回退 CPU。
 4. 打包时 PyInstaller 会漏收集 Anaconda 的 `tcl86t.dll`、`tk86t.dll`、`ffi-7.dll`、`ffi-8.dll`、`ffi.dll` 以及 VC++ 运行库，`build_exe.py` 已手动补齐（漏掉会导致 `_ctypes` DLL load failed 或窗口打不开）。
@@ -241,7 +294,8 @@ language=auto              ; auto/zh/en/ja
 output_format=srt          ; 默认输出格式
 [hardsub_ocr]
 device=gpu                 ; gpu / cpu / auto
-models_root=models/hardsub_ocr
+models_root=models/ocr
+model_dir=models/ocr/PP-OCRv6_medium   ; 界面模型下拉框默认选中的画面模型
 detection_model_name=PP-OCRv6_medium_det
 recognition_model_name=PP-OCRv6_medium_rec
 bottom_ratio=0.4           ; 只识别画面底部 2/5
@@ -288,12 +342,17 @@ GUI 通过 `worker_ocr.py` / `worker_asr.py` 的子进程 stdout JSON 行通信�
 命令行：
 
 ```powershell
-runtime_ocr\python.exe -u zimu\worker_ocr.py --videos tasks.json --lang auto --ffmpeg bin\ffmpeg.exe --app-root . --format srt
-runtime_asr\python.exe -u zimu\worker_asr.py --videos tasks.json --lang ja --ffmpeg bin\ffmpeg.exe --app-root . --format vtt
+runtime_ocr\python.exe -u zimu\worker_ocr.py --videos tasks.json --lang auto --ffmpeg bin\ffmpeg.exe `
+    --app-root . --format srt --model models\ocr\PP-OCRv6_medium
+runtime_asr\python.exe -u zimu\worker_asr.py --videos tasks.json --lang ja --ffmpeg bin\ffmpeg.exe `
+    --app-root . --format vtt --model models\asr\faster-whisper-large-v3
+runtime_asr\python.exe -u zimu\worker_asr.py --videos tasks.json --lang en --ffmpeg bin\ffmpeg.exe `
+    --app-root . --format srt --model models\asr\parakeet-tdt-0.6b-v3
 ```
 
 `tasks.json` 为 `[{"index": 0, "path": "E:\\video\\a.mp4"}, ...]`。
 语言：`auto`（默认语言，画面识别会先探测字幕语言）/ `zh` / `en` / `ja`；格式：`srt / ass / ssa / vtt / sub / idx`。
+`--model` 指定模型文件夹：画面模型需含 `det/` 与 `rec/`；语音模型按文件夹内容自动选择 faster-whisper 或 transformers（Parakeet）。省略时自动使用 `app-root/models/ocr`、`models/asr` 下的第一个可用模型。
 
 `tools/hardsub_ocr.py`、`tools/subtitle_tools.py` 也可以单独导入使用，例如：
 
@@ -310,4 +369,6 @@ recognize_screen_subtitles(r"E:\video", "zh", output_format="ass")
 - **识别很慢或提示回退 CPU**：检查显卡驱动是否过新/过旧、算力是否 >=10 需用 `runtime_ocr129`；状态栏会显示实际设备。
 - **模型下载慢**：设置 `HF_ENDPOINT=https://hf-mirror.com`。
 - **想调松/调严字幕筛选**：编辑 `config.ini` 的 `[subtitle_filter]`，无需改代码。
+- **Parakeet 识别中文/日语为空或乱码**：Parakeet v3 只支持英文等 25 种欧洲语言，中文/日语视频请把“模型”切回 `faster-whisper-large-v3`。
+- **想添加自己的模型**：画面模型放到 `models/ocr/新模型名/`（含 `det/`、`rec/`），语音模型放到 `models/asr/新模型名/`（Whisper 含 `model.bin`，或 transformers 模型含 `config.json` + `model.safetensors`），重启程序后即可在“模型”下拉框选择。
 - **源码运行找不到 `tools`**：确认 `tools/` 与 `zimu/` 同级，或启动时传 `--app-root <含 tools 的目录>`。

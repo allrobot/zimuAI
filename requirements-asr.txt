@@ -1,10 +1,15 @@
 # 语音识别（ASR）运行时依赖，Python 3.13
 # 必须与 OCR 运行时分开（Paddle 与 ctranslate2/torch 的 CUDA 库会冲突）
+# Whisper 模型（faster-whisper）
 faster-whisper==1.2.1
 # 固定 16.1.0：faster-whisper 1.2.1 使用了 av 17+ 已移除的 metadata_errors 参数
 av==16.1.0
-# 固定 1.15.0：huggingface_hub 2.x 与 faster-whisper 1.2.1 不兼容
-huggingface_hub==1.15.0
+# Parakeet 模型（transformers 的 AutoProcessor / AutoModelForTDT）
+transformers==5.27.1
+# PyPI 的 Windows torch 轮子为 CPU 版（约 121 MB）
+torch==2.15.0
+# transformers 5.27.1 会升级 huggingface_hub；本地模型路径下 faster-whisper 1.2.1 实测正常
+huggingface_hub==2.7.0
 # CUDA 12 运行库（可用 nvidia-cublas-cu12==12.6.4.1 / nvidia-cudnn-cu12==9.5.1.17）
 nvidia-cublas-cu12==12.6.4.1
 nvidia-cudnn-cu12==9.5.1.17

@@ -54,6 +54,8 @@ class OCRConfig:
     detection_model_dir: str = ""
     recognition_model_dir: str = ""
     models_root: str = "models/hardsub_ocr"
+    # 画面模型文件夹（下列结构）：<model_dir>/det、<model_dir>/rec，界面模型下拉框选中的就是它
+    model_dir: str = ""
 
 
 @dataclass
@@ -135,7 +137,7 @@ def load_ocr_config() -> OCRConfig:
     section = parser["hardsub_ocr"] if parser.has_section("hardsub_ocr") else {}
     for name in (
         "device", "detection_model_name", "recognition_model_name",
-        "detection_model_dir", "recognition_model_dir", "models_root",
+        "detection_model_dir", "recognition_model_dir", "models_root", "model_dir",
     ):
         if name in section:
             setattr(config, name, section.get(name).strip())
@@ -152,7 +154,7 @@ def load_ocr_config() -> OCRConfig:
     if config.sample_interval <= 0 or config.ocr_batch_size <= 0 or config.max_width < 640:
         raise ValueError("硬字幕 OCR 的采样间隔、批大小或缩放宽度配置无效")
     config.models_root = _resolve_project_path(config.models_root)
-    for name in ("detection_model_dir", "recognition_model_dir"):
+    for name in ("detection_model_dir", "recognition_model_dir", "model_dir"):
         value = getattr(config, name)
         if value:
             setattr(config, name, _resolve_project_path(value))
@@ -758,8 +760,21 @@ class HardSubtitleOCR:
         }
         if device == "cpu":
             kwargs["enable_mkldnn"] = False
-        det_dir = self._existing_model_dir(config.detection_model_dir, config.detection_model_name)
-        rec_dir = self._existing_model_dir(config.recognition_model_dir, config.recognition_model_name)
+        # 画面模型文件夹里可以放 model.json 指定模型名（换用其它 PaddleOCR 模型时用）
+        if config.model_dir:
+            meta_path = Path(config.model_dir) / "model.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    for key in ("detection_model_name", "recognition_model_name"):
+                        if meta.get(key):
+                            kwargs["text_detection_model_name" if key == "detection_model_name"
+                                   else "text_recognition_model_name"] = str(meta[key])
+                            setattr(config, key, str(meta[key]))
+                except (OSError, ValueError):
+                    pass
+        det_dir = self._existing_model_dir(config.detection_model_dir, config.detection_model_name, "det")
+        rec_dir = self._existing_model_dir(config.recognition_model_dir, config.recognition_model_name, "rec")
         if det_dir:
             kwargs["text_detection_model_dir"] = det_dir
         if rec_dir:
@@ -801,8 +816,10 @@ class HardSubtitleOCR:
             self._ocr_kwargs = dict(kwargs, device="cpu", enable_mkldnn=False)
             self.ocr = PaddleOCR(**self._ocr_kwargs)
 
-    def _existing_model_dir(self, configured: str, model_name: str) -> str:
+    def _existing_model_dir(self, configured: str, model_name: str, subfolder: str = "det") -> str:
         candidates = [configured] if configured else []
+        if self.config.model_dir:
+            candidates.append(str(Path(self.config.model_dir) / subfolder))
         candidates.append(str(Path(self.config.models_root) / "official_models" / model_name))
         for candidate in candidates:
             if candidate and Path(candidate).is_dir() and any(Path(candidate).glob("inference.*")):

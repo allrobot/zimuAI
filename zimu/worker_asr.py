@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
-"""语音字幕识别工作进程（批量）：一次加载 Whisper 模型，处理一批视频。
+"""语音字幕识别工作进程（批量）：一次加载模型，处理一批视频。
 
-依赖：faster-whisper（建议独立 Python 环境，避免与 Paddle 的 CUDA 库冲突）。
+支持两类模型（按 --model 指定的文件夹自动识别）：
+- Whisper：faster-whisper，模型文件夹含 model.bin（建议独立 Python 环境，避免与 Paddle 的 CUDA 库冲突）。
+- Parakeet：transformers（AutoModelForTDT），模型文件夹含 config.json + model.safetensors，
+  如 nvidia/parakeet-tdt-0.6b-v3（仅支持英文等欧洲语言，不支持中文/日语）。
 
 用法:
     python worker_asr.py --videos <任务JSON> --lang auto|zh|en|ja --ffmpeg <ffmpeg路径> [--model <模型目录或名称>]
@@ -19,6 +22,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,6 +30,11 @@ import time
 from pathlib import Path
 
 DEFAULT_MODEL = "Systran/faster-whisper-large-v3"
+SENTENCE_ENDINGS = (".", "!", "?", "…", "。", "！", "？")
+CLAUSE_ENDINGS = (",", "，", ";", "；", ":", "：")
+PARAKEET_UNSUPPORTED_LANGUAGES = {"zh", "ja"}
+# Parakeet 单段最长处理时长（秒）：过长时在静音点切段，避免显存/内存和位置编码溢出
+PARAKEET_CHUNK_SECONDS = 110.0
 
 
 def emit(**payload) -> None:
@@ -64,18 +73,46 @@ def add_cuda_dll_dirs(app_root: str = "") -> None:
                 os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
 
 
+def detect_engine(model_path: str) -> str:
+    """根据模型文件夹内容判断推理引擎：whisper（faster-whisper）或 parakeet（transformers）。"""
+    path = Path(model_path)
+    if path.is_dir():
+        config_file = path / "config.json"
+        if config_file.is_file():
+            try:
+                config = json.loads(config_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                config = {}
+            model_type = str(config.get("model_type", "")).lower()
+            architectures = [str(item).lower() for item in (config.get("architectures") or [])]
+            if "parakeet" in model_type or any("parakeet" in item for item in architectures):
+                return "parakeet"
+        if (path / "model.bin").is_file():
+            return "whisper"
+        if (path / "model.safetensors").is_file():
+            return "parakeet"
+    if "parakeet" in str(model_path).lower():
+        return "parakeet"
+    return "whisper"
+
+
 def resolve_model(explicit: str, app_root: str = "") -> str:
-    """优先使用显式路径/名称，其次使用程序目录内置模型，最后查本机 HuggingFace 缓存。"""
+    """优先使用显式路径/名称，其次使用程序目录内置模型（models/asr），最后查本机 HuggingFace 缓存。"""
     if explicit:
         return explicit
     env_model = os.environ.get("WHISPER_MODEL", "").strip()
     if env_model:
         return env_model
     if app_root:
-        bundled = Path(app_root) / "models" / "whisper"
-        if bundled.is_dir():
+        for folder in ("asr", "whisper"):
+            bundled = Path(app_root) / "models" / folder
+            if not bundled.is_dir():
+                continue
             for candidate in sorted(bundled.iterdir()):
-                if (candidate / "model.bin").is_file():
+                if not candidate.is_dir():
+                    continue
+                if any((candidate / marker).is_file()
+                       for marker in ("model.bin", "model.safetensors")):
                     return str(candidate)
     cache = Path.home() / ".cache" / "huggingface" / "hub"
     for name in ("models--Systran--faster-whisper-large-v3", "models--Systran--faster-whisper-medium"):
@@ -153,13 +190,154 @@ def extract_audio(ffmpeg: str, video: Path, target: Path) -> None:
         raise RuntimeError(f"ffmpeg 提取音频失败：{(result.stderr or '').strip().splitlines()[-3:]}")
 
 
+def load_parakeet(model_path: str, force_cpu: bool = False):
+    """加载 transformers Parakeet 模型，返回 (processor, model, device)。"""
+    import torch
+    from transformers import AutoModelForTDT, AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(model_path)
+    model = AutoModelForTDT.from_pretrained(model_path)
+    device = "cpu" if force_cpu or not torch.cuda.is_available() else "cuda"
+    model.to(device)
+    model.eval()
+    return processor, model, device
+
+
+def read_wav_audio(path: Path):
+    """读取 16k 单声道 PCM WAV，返回 float32 numpy 数组（[-1, 1]）。"""
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(path), "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        frames = handle.readframes(handle.getnframes())
+    if width != 2:
+        raise RuntimeError(f"仅支持 16 bit PCM 音频（当前 {width * 8} bit）")
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    if rate != 16000:
+        count = max(1, int(round(len(audio) * 16000 / rate)))
+        audio = np.interp(np.linspace(0, len(audio) - 1, count), np.arange(len(audio)),
+                          audio).astype(np.float32)
+    return audio
+
+
+def split_audio(audio, sample_rate: int = 16000, max_seconds: float = PARAKEET_CHUNK_SECONDS):
+    """长音频切段：优先在静音处下刀，返回 [(起始偏移秒, 片段数组)]。"""
+    import numpy as np
+
+    total = len(audio)
+    limit = int(max_seconds * sample_rate)
+    if total <= limit:
+        return [(0.0, audio)]
+    window = int(0.05 * sample_rate)
+    chunks = []
+    start = 0
+    while start < total:
+        if total - start <= limit:
+            chunks.append((start / sample_rate, audio[start:]))
+            break
+        cut = start + limit
+        search_start = max(start + int(20 * sample_rate), cut - int(3 * sample_rate))
+        best_position, best_energy = cut, None
+        for position in range(search_start, cut - window + 1, window):
+            fragment = audio[position:position + window]
+            energy = float(np.dot(fragment, fragment))
+            if best_energy is None or energy < best_energy:
+                best_energy, best_position = energy, position + window // 2
+        chunks.append((start / sample_rate, audio[start:best_position]))
+        start = best_position
+    return chunks
+
+
+def tokens_to_cues(tokens: list[dict]) -> list[tuple[float, float, str]]:
+    """把 Parakeet 的 token 级时间戳按停顿/标点/长度合并成字幕条。"""
+    groups: list[list[tuple[float, float, str]]] = []
+    current: list[tuple[float, float, str]] = []
+
+    def current_text(items) -> str:
+        return re.sub(r"\s+", " ", "".join(item[2] for item in items)).strip()
+
+    for token in tokens:
+        text = token["text"]
+        if current:
+            prev_end = current[-1][1]
+            gap = token["start"] - prev_end
+            duration = prev_end - current[0][0]
+            joined = current_text(current)
+            if (gap >= 0.6 or duration >= 6.5 or len(joined) >= 80
+                    or joined.endswith(SENTENCE_ENDINGS)
+                    or (joined.endswith(CLAUSE_ENDINGS) and (duration >= 4.5 or len(joined) >= 56))):
+                groups.append(current)
+                current = []
+        current.append((float(token["start"]), float(token["end"]), text))
+    if current:
+        groups.append(current)
+
+    cues: list[list] = []
+    for group in groups:
+        text = current_text(group)
+        if not text:
+            continue
+        start = max(0.0, group[0][0])
+        end = max(item[1] for item in group)
+        if end <= start:
+            end = start + 0.4
+        cues.append([start, end, text])
+    # 相邻字幕不重叠；过短字幕至少显示 0.4 秒且不压到下一条
+    for index, cue in enumerate(cues):
+        next_start = cues[index + 1][0] if index + 1 < len(cues) else None
+        if next_start is not None and cue[1] > next_start:
+            cue[1] = max(cue[0] + 0.1, next_start)
+        if cue[1] - cue[0] < 0.4:
+            limit = next_start if next_start is not None and next_start > cue[0] else cue[0] + 0.4
+            cue[1] = min(cue[0] + 0.4, limit)
+            if cue[1] <= cue[0]:
+                cue[1] = cue[0] + 0.2
+    return [(start, end, text) for start, end, text in cues if end > start]
+
+
+def transcribe_parakeet(processor, model, device: str, audio_path: Path, progress=None):
+    """用 Parakeet（transformers）识别音频，返回 [(start, end, text)]。"""
+    import torch
+
+    audio = read_wav_audio(audio_path)
+    chunks = split_audio(audio)
+    tokens: list[dict] = []
+    for index, (offset, chunk) in enumerate(chunks):
+        inputs = processor(chunk, sampling_rate=16000, return_tensors="pt")
+        inputs = {key: value.to(device) for key, value in inputs.items()}
+        # 关键：Parakeet 生成时 attention_mask 必须是整型，布尔 mask 会导致全部输出 blank
+        inputs["attention_mask"] = inputs["attention_mask"].long()
+        with torch.inference_mode():
+            output = model.generate(**inputs, return_dict_in_generate=True)
+        _, timestamps = processor.decode(output.sequences.cpu(), durations=output.durations.cpu(),
+                                         skip_special_tokens=True)
+        for item in (timestamps[0] if timestamps else []):
+            text = str(item.get("token", ""))
+            if not text:
+                continue
+            tokens.append({
+                "start": offset + float(item["start"]),
+                "end": offset + float(item["end"]),
+                "text": text,
+            })
+        if progress:
+            progress((index + 1) / len(chunks))
+    return tokens_to_cues(tokens)
+
+
 def main() -> int:
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     parser = argparse.ArgumentParser()
     parser.add_argument("--videos", required=True, help="任务 JSON 路径")
     parser.add_argument("--lang", default="auto")
     parser.add_argument("--ffmpeg", default="ffmpeg")
-    parser.add_argument("--model", default="")
+    parser.add_argument("--model", default="", help="模型文件夹（Whisper 或 Parakeet）")
     parser.add_argument("--app-root", default="", help="程序目录（用于查找内置模型）")
     parser.add_argument("--format", default="srt",
                         choices=["srt", "ass", "ssa", "vtt", "sub", "idx"])
@@ -192,34 +370,48 @@ def main() -> int:
         emit(event="batch_done")
         return 0
 
-    try:
-        from faster_whisper import WhisperModel
-    except Exception as exc:  # noqa: BLE001
-        emit(event="error", index=-1, message=f"未安装 faster-whisper：{exc}")
-        return 2
-
     language = None if args.lang in ("auto", "", "默认语言") else args.lang
     model_path = resolve_model(args.model, args.app_root)
-    emit(event="info", index=-1, message=f"模型：{model_path}")
+    engine = detect_engine(model_path)
+    emit(event="info", index=-1, message=f"模型：{model_path}（{'Parakeet' if engine == 'parakeet' else 'Whisper'}）")
     from tools.subtitle_filter import load_filter_config
     from tools.subtitle_tools import SubtitleSegment
     filter_config = load_filter_config(app_root / "config.ini")
 
+    processor = None
     model = None
-    last_error = None
-    # 依次降级：新卡 float16 → 老卡 int8_float16 → 极老卡 int8 → CPU
-    for device, compute_type in (("cuda", "float16"), ("cuda", "int8_float16"),
-                                 ("cuda", "int8"), ("cpu", "int8")):
+    device = ""
+    if engine == "parakeet":
+        if language in PARAKEET_UNSUPPORTED_LANGUAGES:
+            emit(event="error", index=-1,
+                 message="Parakeet 模型不支持中文/日语（仅支持英文等欧洲语言），请切换语音模型或语言")
+            return 2
         try:
-            model = WhisperModel(model_path, device=device, compute_type=compute_type)
-            emit(event="info", index=-1, message=f"设备：{device}（{compute_type}）")
-            break
+            processor, model, device = load_parakeet(model_path)
         except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            model = None
-    if model is None:
-        emit(event="error", index=-1, message=f"加载 Whisper 模型失败：{last_error}")
-        return 1
+            emit(event="error", index=-1, message=f"加载 Parakeet 模型失败：{exc}")
+            return 1
+        emit(event="info", index=-1, message=f"设备：{device}")
+    else:
+        try:
+            from faster_whisper import WhisperModel
+        except Exception as exc:  # noqa: BLE001
+            emit(event="error", index=-1, message=f"未安装 faster-whisper：{exc}")
+            return 2
+        last_error = None
+        # 依次降级：新卡 float16 → 老卡 int8_float16 → 极老卡 int8 → CPU
+        for device, compute_type in (("cuda", "float16"), ("cuda", "int8_float16"),
+                                     ("cuda", "int8"), ("cpu", "int8")):
+            try:
+                model = WhisperModel(model_path, device=device, compute_type=compute_type)
+                emit(event="info", index=-1, message=f"设备：{device}（{compute_type}）")
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                model = None
+        if model is None:
+            emit(event="error", index=-1, message=f"加载 Whisper 模型失败：{last_error}")
+            return 1
     model_device = device
 
     for job in jobs:
@@ -236,20 +428,34 @@ def main() -> int:
                     emit(event="stage", index=index, text="提取音频")
                     audio_path = Path(temp_dir) / "audio.wav"
                     extract_audio(ffmpeg, video, audio_path)
-                    segments, info = model.transcribe(str(audio_path), language=language,
-                                                      vad_filter=True, beam_size=5)
-                    cues = []
-                    duration = float(getattr(info, "duration", 0.0) or 0.0)
-                    last_report = 0.0
-                    for segment in segments:
-                        text = (segment.text or "").strip()
-                        if text:
-                            cues.append((float(segment.start), float(segment.end), text))
-                        now = time.time()
-                        if duration > 0 and now - last_report > 2:
-                            last_report = now
-                            percent = min(99, int(float(segment.end) / duration * 100))
-                            emit(event="stage", index=index, text=f"识别语音 {percent}%")
+                    if engine == "parakeet":
+                        last_report = {"time": 0.0}
+
+                        def report(fraction: float) -> None:
+                            now = time.time()
+                            if now - last_report["time"] < 1.5 and fraction < 1.0:
+                                return
+                            last_report["time"] = now
+                            emit(event="stage", index=index,
+                                 text=f"识别语音 {min(99, int(fraction * 100))}%")
+
+                        emit(event="stage", index=index, text="识别语音 0%")
+                        cues = transcribe_parakeet(processor, model, model_device, audio_path, report)
+                    else:
+                        segments, info = model.transcribe(str(audio_path), language=language,
+                                                          vad_filter=True, beam_size=5)
+                        cues = []
+                        duration = float(getattr(info, "duration", 0.0) or 0.0)
+                        last_report = 0.0
+                        for segment in segments:
+                            text = (segment.text or "").strip()
+                            if text:
+                                cues.append((float(segment.start), float(segment.end), text))
+                            now = time.time()
+                            if duration > 0 and now - last_report > 2:
+                                last_report = now
+                                percent = min(99, int(float(segment.end) / duration * 100))
+                                emit(event="stage", index=index, text=f"识别语音 {percent}%")
                 break
             except Exception as exc:  # noqa: BLE001
                 lowered = str(exc).lower()
@@ -258,9 +464,13 @@ def main() -> int:
                     # 显卡算力不受支持等运行期错误：整体改用 CPU 重载模型后重试本条
                     emit(event="info", index=-1, message=f"GPU 运行出错，已改用 CPU 重试：{exc}")
                     try:
-                        model = WhisperModel(model_path, device="cpu", compute_type="int8")
-                        model_device = "cpu"
-                        emit(event="info", index=-1, message="设备：cpu（int8）")
+                        if engine == "parakeet":
+                            processor, model, model_device = load_parakeet(model_path, force_cpu=True)
+                            emit(event="info", index=-1, message=f"设备：{model_device}")
+                        else:
+                            model = WhisperModel(model_path, device="cpu", compute_type="int8")
+                            model_device = "cpu"
+                            emit(event="info", index=-1, message="设备：cpu（int8）")
                         continue
                     except Exception as reload_exc:  # noqa: BLE001
                         emit(event="error", index=index, message=f"语音识别失败：{exc}（CPU 兜底也失败：{reload_exc}）")

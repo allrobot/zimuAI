@@ -51,6 +51,41 @@ APP_DIR = app_dir()
 CONFIG_PATH = APP_DIR / "app_config.json"
 
 
+def discover_models(kind: str) -> list[tuple[str, Path]]:
+    """列出 models/<ocr|asr>/ 下的模型文件夹（画面模型需含 det/rec，语音模型含模型文件）。"""
+    found: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+
+    def add(name: str, path: Path) -> None:
+        key = name.casefold()
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            found.append((name, path))
+
+    for base in (APP_DIR, APP_DIR.parent):
+        root = base / "models" / kind
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if not child.is_dir():
+                continue
+            if kind == "ocr":
+                if (child / "det").is_dir() and (child / "rec").is_dir():
+                    add(child.name, child)
+            elif any((child / marker).is_file()
+                     for marker in ("model.bin", "model.safetensors", "config.json")):
+                add(child.name, child)
+    # 兼容旧目录结构：models/whisper/<模型>
+    if kind == "asr" and not found:
+        for base in (APP_DIR, APP_DIR.parent):
+            root = base / "models" / "whisper"
+            if root.is_dir():
+                for child in sorted(root.iterdir()):
+                    if (child / "model.bin").is_file():
+                        add(child.name, child)
+    return found
+
+
 def hide_console_flag() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -369,6 +404,7 @@ class WorkerRunner:
             "--ffmpeg", tab.run_ffmpeg,
             "--app-root", str(APP_DIR),
             "--format", tab.run_format,
+            "--model", tab.run_model,
         ]
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
@@ -459,9 +495,16 @@ class RecognizeTab(ttk.Frame):
         self.language_var = tk.StringVar(value=app.settings.get(f"{kind}_language", "默认语言"))
         saved_format = str(app.settings.get(f"{kind}_format", "srt") or "srt").lower()
         self.format_var = tk.StringVar(value=saved_format if saved_format in SUBTITLE_FORMATS else "srt")
-        # 后台线程不能直接读 Tk 变量，开始处理时在主线程快照到这两个普通字段
+        # 模型下拉框：扫描 models/ocr 或 models/asr 下的模型文件夹
+        self.models = discover_models(kind)
+        model_names = [name for name, _path in self.models]
+        saved_model = str(app.settings.get(f"{kind}_model", "") or "")
+        self.model_var = tk.StringVar(value=saved_model if saved_model in model_names
+                                      else (model_names[0] if model_names else ""))
+        # 后台线程不能直接读 Tk 变量，开始处理时在主线程快照到这些普通字段
         self.run_language = "auto"
         self.run_format = "srt"
+        self.run_model = ""
         self.run_ffmpeg = ""
         self.page_var = tk.StringVar()
         self.count_var = tk.StringVar()
@@ -527,8 +570,22 @@ class RecognizeTab(ttk.Frame):
         self.stop_button.grid(row=lang_row, column=3, sticky="w", padx=(6, 0), pady=4)
         self.stop_button.state(["disabled"])
 
+        # 模型下拉框：列出 models/ocr 或 models/asr 下可用模型文件夹
+        model_row = lang_row + 1
+        ttk.Label(self, text="模型：").grid(row=model_row, column=0, sticky="e", padx=(0, 4), pady=(2, 4))
+        model_names = [name for name, _path in self.models]
+        self.model_combo = ttk.Combobox(self, textvariable=self.model_var, state="readonly",
+                                        width=26, values=model_names)
+        self.model_combo.grid(row=model_row, column=1, columnspan=3, sticky="w", pady=(2, 4))
+        if model_names:
+            self.model_combo.bind("<<ComboboxSelected>>", lambda _event: self.app.settings.set(
+                f"{self.kind}_model", self.model_var.get()))
+        else:
+            self.model_combo.state(["disabled"])
+            self.model_var.set("未找到模型文件夹")
+
         table_frame = ttk.Frame(self)
-        table_frame.grid(row=lang_row + 1, column=0, columnspan=6, sticky="ew", pady=(8, 0))
+        table_frame.grid(row=model_row + 1, column=0, columnspan=6, sticky="ew", pady=(8, 0))
         table_frame.columnconfigure(0, weight=1)
 
         header = tk.Frame(table_frame, bg="#e8e8e8")
@@ -545,7 +602,7 @@ class RecognizeTab(ttk.Frame):
         self.rows_frame.columnconfigure(0, weight=1)
 
         pager = ttk.Frame(self)
-        pager.grid(row=lang_row + 2, column=0, columnspan=6, sticky="ew", pady=(6, 0))
+        pager.grid(row=model_row + 2, column=0, columnspan=6, sticky="ew", pady=(6, 0))
         ttk.Button(pager, text="←", width=3, command=lambda: self.turn_page(-1)).pack(side="left")
         ttk.Button(pager, text="→", width=3, command=lambda: self.turn_page(1)).pack(side="left", padx=(4, 0))
         ttk.Label(pager, textvariable=self.page_var).pack(side="left", padx=(10, 6))
@@ -555,7 +612,7 @@ class RecognizeTab(ttk.Frame):
         # 状态栏独立一行并允许换行，避免窄窗口下把其它控件挤出去
         ttk.Label(self, textvariable=self.status_var, foreground="#555",
                   wraplength=self.app.win_width - int(40 * scale), justify="left").grid(
-            row=lang_row + 3, column=0, columnspan=6, sticky="ew", pady=(4, 0))
+            row=model_row + 3, column=0, columnspan=6, sticky="ew", pady=(4, 0))
 
         self.columnconfigure(1, weight=1)
         # 键盘操作：Delete/Backspace 移除、Ctrl+A 全选当前页、Esc 取消选择
@@ -568,7 +625,8 @@ class RecognizeTab(ttk.Frame):
     def _set_editable(self, editable: bool) -> None:
         """运行/暂停期间锁定配置；只有终止或整批结束才恢复。"""
         state = "!disabled" if editable else "disabled"
-        for widget in (self.btn_folder, self.btn_videos, self.btn_clear, self.lang_combo, self.format_combo):
+        for widget in (self.btn_folder, self.btn_videos, self.btn_clear, self.lang_combo,
+                       self.format_combo, self.model_combo):
             widget.state([state])
         self.stop_button.state(["disabled" if editable else "!disabled"])
 
@@ -786,6 +844,14 @@ class RecognizeTab(ttk.Frame):
 
     def language_code(self) -> str:
         return LANGUAGE_CHOICES.get(self.language_var.get(), "auto")
+
+    def model_path(self) -> Path | None:
+        """界面模型下拉框选中的模型文件夹（未选择时取第一个可用模型）。"""
+        selected = self.model_var.get()
+        for name, path in self.models:
+            if name == selected:
+                return path
+        return self.models[0][1] if self.models else None
 
     def choose_folder(self) -> None:
         folder = filedialog.askdirectory(title="选择视频所在文件夹", initialdir=self._initial_dir())
@@ -1093,6 +1159,15 @@ class RecognizeTab(ttk.Frame):
             return
         self.run_language = self.language_code()
         self.run_format = self.format_var.get() or "srt"
+        selected_model = self.model_path()
+        self.run_model = str(selected_model or "")
+        if self.kind == "ocr":
+            self.run_module = "paddleocr"
+        elif selected_model is not None and not (selected_model / "model.bin").is_file():
+            # Parakeet 等 transformers 模型
+            self.run_module = "transformers"
+        else:
+            self.run_module = "faster_whisper"
         self.run_ffmpeg = self.ffmpeg_path()
         self._cpu_notified = False
         self.start_var.set("准备中…")
@@ -1135,8 +1210,10 @@ class RecognizeTab(ttk.Frame):
 
     def _resolve_python(self) -> Path | None:
         """定位能运行识别引擎的 Python 解释器（成功结果会缓存到配置）。"""
-        module = "paddleocr" if self.kind == "ocr" else "faster_whisper"
-        cached = self._python_cache.get(self.kind)
+        module = getattr(self, "run_module", "") or (
+            "paddleocr" if self.kind == "ocr" else "faster_whisper")
+        cache_key = f"{self.kind}:{module}"
+        cached = self._python_cache.get(cache_key)
         if cached is not None:
             return cached
         configured = self.app.settings.get(f"{self.kind}_python", "")
@@ -1146,13 +1223,13 @@ class RecognizeTab(ttk.Frame):
         candidates += python_candidates(self.kind)
         for candidate in candidates:
             if probe_python(candidate, module):
-                self._python_cache[self.kind] = candidate
+                self._python_cache[cache_key] = candidate
                 self.app.settings.set(f"{self.kind}_python", str(candidate))
                 return candidate
         self.python_error = (
             f"未找到可用的 Python 解释器（需要能 import {module}）。\n\n"
             f"画面识别需要安装 paddleocr + paddlepaddle-gpu；\n"
-            f"语音识别需要安装 faster-whisper。\n"
+            f"语音识别需要安装 faster-whisper（Parakeet 模型还需要 transformers + torch）。\n"
             f"安装后可在 {CONFIG_PATH.name} 中手动填写 {self.kind}_python 路径。")
         return None
 
