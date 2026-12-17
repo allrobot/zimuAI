@@ -7,7 +7,7 @@ Windows 桌面字幕生成工具：识别视频画面里的**硬字幕**（Paddl
 ## 一、功能概览
 
 - **双选项卡**：画面识别（OCR）、语音识别（ASR），共用同一块 GPU，同一时间只允许一个任务运行。
-- **模型下拉框**：两个选项卡各有“模型”下拉框，分别列出 `models/ocr/` 与 `models/asr/` 下的模型文件夹（画面模型需含 `det/`、`rec/`；语音模型支持 Whisper 的 `model.bin` 与 Parakeet 的 `model.safetensors`），选择会被记住；放入新的模型文件夹并重启程序即可切换。
+- **模型下拉框与语言**：两个选项卡各有“模型”下拉框，分别列出 `models/ocr/` 与 `models/asr/` 下的模型文件夹（画面模型需含 `det/`、`rec/`；语音模型支持 Whisper 的 `model.bin` 与 Parakeet 的 `model.safetensors`），选择会被记住；放入新模型文件夹后点【刷新模型】即可切换，无需重启。**默认语言下拉框会按当前模型只显示其支持的语言**，对应关系在 `config.ini` 的 `[model_languages]` / `[language_names]` 中维护，可自行增删。
 - **语音模型**：默认 `faster-whisper-large-v3`（支持中文/日语/英语等）；另内置 `parakeet-tdt-0.6b-v3`（英文等欧洲语言，**不支持中文/日语**，强制中文/日语会直接报错提示）。
 - **批量处理**：视频/文件夹拖入窗口，整批只加载一次模型；已有字幕（`.srt/.ass/.ssa/.vtt/.sub/.idx/.sup/.smi`）自动跳过。
 - **界面**：中文，tkinter；禁止手动缩放窗口，宽度固定、高度随当前页行数变化，启动居中，跟随 Windows 系统 DPI（125%/150%/200%）。
@@ -24,36 +24,41 @@ Windows 桌面字幕生成工具：识别视频画面里的**硬字幕**（Paddl
 
 ```
 zimuAI/
-├─ zimu/                              桌面程序与打包脚本
+├─ zimu/                              可整体迁移的自包含开发/打包目录
 │  ├─ subtitle_studio.py              GUI 主程序（tkinter）
 │  ├─ worker_ocr.py                   画面识别工作进程（向 GUI 输出 JSON 行事件）
 │  ├─ worker_asr.py                   语音识别工作进程
-│  ├─ build_portable_envs.py          用 conda 创建 3 个便携运行时并裁剪
-│  ├─ build_exe.py                    用 PyInstaller 组装 dist/SubtitleStudio
+│  ├─ build_portable_envs.py          用 conda 在 zimu 下创建 runtime_ocr / runtime_ocr129 / runtime_asr
+│  ├─ build_exe.py                    用 PyInstaller 从 zimu 内资源组装 dist/SubtitleStudio
 │  ├─ make_portable_zip.py            把 dist/SubtitleStudio 压成 zip
 │  ├─ 使用说明.txt                     给最终用户的一页说明（会打进分发包）
-│  ├─ config.ini                      程序内附 config.ini（与根目录同步）
+│  ├─ 模型使用手册.txt                 模型下载/扩展/语言配置说明（界面【模型手册】打开）
+│  ├─ config.ini                      程序配置（与根目录同步，含 [model_languages] / [language_names]）
+│  ├─ tools/                          识别引擎副本（随 zimu 一并迁移/打包）
+│  │  ├─ hardsub_ocr.py               PaddleOCR 硬字幕识别 + 字幕段合并（含中文路径兼容）
+│  │  ├─ subtitle_tools.py            字幕读取/写入/格式转换
+│  │  └─ subtitle_filter.py           字幕内容正则清洗与有效性投票判定
 │  ├─ subtitle_generator_standalone.py  旧版独立语音字幕 CLI（可选，legacy）
 │  ├─ subtitle_generator_standalone.spec
 │  └─ build.bat                       旧版独立 CLI 的打包脚本（可选，legacy）
-├─ tools/                             识别引擎（worker 通过 --app-root 找到它）
-│  ├─ hardsub_ocr.py                  PaddleOCR 硬字幕识别 + 字幕段合并
-│  ├─ subtitle_tools.py               字幕读取/写入/格式转换（srt/ass/ssa/vtt/sub/idx…）
-│  └─ subtitle_filter.py              字幕内容正则清洗与有效性投票判定
-├─ config.ini                         主配置（OCR、筛选规则、Whisper 模型路径）
+├─ tools/                             识别引擎（根目录，与 zimu/tools 同步，供旧 CLI 使用）
+├─ config.ini                         主配置（OCR、筛选规则、模型语言列表等）
 ├─ requirements-ocr.txt               OCR 运行时依赖（Python 3.11）
 ├─ requirements-asr.txt               ASR 运行时依赖（Python 3.13）
 ├─ requirements-dev.txt               打包机依赖（PyInstaller）
 └─ README.md
 ```
 
-> `tools/` 必须与 `zimu/` 同级（源码运行与打包脚本都按 `zimu/../tools` 查找）。
-> 模型、ffmpeg、便携运行时、`dist/`、`build/` 均未入库，按下面步骤生成/下载：
+> `zimu/` 是完整自包含目录：`tools/`、`config.ini`、模型、ffmpeg、便携运行时都在 `zimu/` 内，复制整个 `zimu/` 即可到另一台电脑开发或打包；根目录 `tools/`、`config.ini` 与 `zimu/` 内保持同步。
+> 模型、ffmpeg、便携运行时、`dist/`、`build/` 均未入库，按下面步骤生成/下载到 `zimu/` 下：
 >
 > ```
-> models/
+> zimu/models/
 > ├─ ocr/<画面模型名>/det、rec      画面识别模型（如 PP-OCRv6_medium）
 > └─ asr/<语音模型名>/              语音识别模型（faster-whisper-large-v3、parakeet-tdt-0.6b-v3）
+> zimu/bin/                         ffmpeg.exe、ffprobe.exe
+> zimu/runtime_ocr{,129}/           便携 OCR 运行时（由 build_portable_envs.py 生成）
+> zimu/runtime_asr/                 便携 ASR 运行时（由 build_portable_envs.py 生成）
 > ```
 
 ---
@@ -107,16 +112,16 @@ conda create -p .\runtime\asr313 python=3.13 -y
 
 ### 3. 下载模型
 
-模型统一放在项目根的 `models/ocr/`（画面）与 `models/asr/`（语音）下，每个模型一个文件夹；
-界面“模型”下拉框会自动列出这些文件夹。
+模型统一放在 `zimu/models/ocr/`（画面）与 `zimu/models/asr/`（语音）下，每个模型一个文件夹；
+界面“模型”下拉框会自动列出这些文件夹（详细说明见 `zimu/模型使用手册.txt`，也支持通过 `config.ini` 自定义模型对应语言）。
 
 **OCR 模型**（`PP-OCRv6_medium_det`、`PP-OCRv6_medium_rec`，来自 hf-mirror 镜像的 `PaddlePaddle/*` 仓库）：
 
 ```powershell
 $env:HF_ENDPOINT = "https://hf-mirror.com"
 pip install -U "huggingface_hub[cli]"
-huggingface-cli download PaddlePaddle/PP-OCRv6_medium_det --local-dir models/ocr/PP-OCRv6_medium/det
-huggingface-cli download PaddlePaddle/PP-OCRv6_medium_rec --local-dir models/ocr/PP-OCRv6_medium/rec
+huggingface-cli download PaddlePaddle/PP-OCRv6_medium_det --local-dir zimu/models/ocr/PP-OCRv6_medium/det
+huggingface-cli download PaddlePaddle/PP-OCRv6_medium_rec --local-dir zimu/models/ocr/PP-OCRv6_medium/rec
 ```
 
 目录里实际需要 `inference.pdiparams`、`inference.json`、`inference.yml`（可选 `README.md`），结构为：
@@ -134,7 +139,7 @@ models/ocr/PP-OCRv6_medium/
 
 ```powershell
 $env:HF_ENDPOINT = "https://hf-mirror.com"
-huggingface-cli download Systran/faster-whisper-large-v3 --local-dir models/asr/faster-whisper-large-v3
+huggingface-cli download Systran/faster-whisper-large-v3 --local-dir zimu/models/asr/faster-whisper-large-v3
 ```
 
 需要的文件：`model.bin`、`config.json`、`tokenizer.json`、`vocabulary.json`（或 `vocabulary.txt`）等。
@@ -146,7 +151,7 @@ huggingface-cli download Systran/faster-whisper-large-v3 --local-dir models/asr/
 
 ```powershell
 $base = "https://hf-mirror.com/nvidia/parakeet-tdt-0.6b-v3/resolve/main"
-$dst = "models/asr/parakeet-tdt-0.6b-v3"
+$dst = "zimu/models/asr/parakeet-tdt-0.6b-v3"
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 foreach ($f in "config.json", "generation_config.json", "processor_config.json", "tokenizer_config.json", "tokenizer.json", "model.safetensors") {
     curl.exe -L --retry 5 -o "$dst/$f" "$base/$f"
@@ -197,29 +202,27 @@ C:\ProgramData\Anaconda3\python.exe zimu\subtitle_studio.py
 打包机需要：Python 3.11（Anaconda 即可，带 tkinter）、`pip install -r requirements-dev.txt`（PyInstaller）、conda、ffmpeg、模型。
 
 ```powershell
-# 1) 生成三个便携运行时到 zimu/dist/SubtitleStudio/runtime_ocr、runtime_ocr129、runtime_asr
+# 1) 在 zimu 下生成三个便携运行时：zimu/runtime_ocr、runtime_ocr129、runtime_asr
 python zimu\build_portable_envs.py
 
-# 2) 组装 dist/SubtitleStudio（PyInstaller + workers + tools + 模型 + ffmpeg + VC 运行库 DLL）
+# 2) 从 zimu 内资源组装 zimu/dist/SubtitleStudio（PyInstaller + workers + tools + 模型 + ffmpeg + VC 运行库 DLL）
 python zimu\build_exe.py
 
 # 3) 压缩为分发包（输出 zimu/dist/SubtitleStudio_portable.zip）
 python zimu\make_portable_zip.py
 ```
 
-**打包前必须按本机情况修改 `zimu/build_exe.py` 顶部的常量：**
+**打包所需的资源全部位于 `zimu/` 下：**
 
-```python
-FFMPEG_BIN = Path(r"C:\Tools\Video_Tools\...\bin")  # 含 ffmpeg.exe 与 ffprobe.exe 的目录
-WHISPER_CACHE = Path.home() / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-large-v3"  # 可选：源码没放 Whisper 模型时的兜底
-```
-
-其它路径约定：
-- 画面模型：`<repo>/models/ocr/<模型名>/`（`build_exe.py` 复制到 `dist/SubtitleStudio/models/ocr/`）
-- 语音模型：`<repo>/models/asr/<模型名>/`（复制到 `dist/SubtitleStudio/models/asr/`，可同时包含 Whisper 与 Parakeet）
+- 画面模型：`zimu/models/ocr/<模型名>/`（`build_exe.py` 复制到 `zimu/dist/SubtitleStudio/models/ocr/`）
+- 语音模型：`zimu/models/asr/<模型名>/`（复制到 `zimu/dist/SubtitleStudio/models/asr/`，可同时包含 Whisper 与 Parakeet）
+- 语音运行时与模型：`zimu/runtime_ocr`、`runtime_ocr129`、`runtime_asr`
+- ffmpeg：`zimu/bin/ffmpeg.exe`、`zimu/bin/ffprobe.exe`（缺失时回退到 `build_exe.py` 中 `FALLBACK_FFMPEG_BIN`）
+- 配置：`zimu/config.ini` 会复制到 `zimu/dist/SubtitleStudio/config.ini`；工具脚本来自 `zimu/tools/`
 - 旧版目录 `models/hardsub_ocr`、`models/whisper` 会在打包时自动清理，避免重复占用体积
-- 配置：根目录 `config.ini` 会复制到 `dist/SubtitleStudio/config.ini`
 - `build_portable_envs.py` 末尾的 `prune()` 会裁掉 OCR 用不到的 `nvidia/cufft|cusolver|cusparse|curand`、删除 `runtime_asr` 的 nvidia 副本（由 `worker_asr.py` 复用 `runtime_ocr` 的库），并移除 `pip`、`hf_xet`。
+
+> 中文路径兼容：当程序/模型/缓存路径包含中文时，`tools/hardsub_ocr.py` 会自动在纯 ASCII 目录（默认 `C:\ProgramData\ZimuSubtitleStudio`）创建目录联接（失败时复制）供 Paddle C++ 推理引擎读取模型，避免 `[json.exception.parse_error.101] ... empty input` 初始化失败。
 
 构建完成后 `dist/SubtitleStudio/` 布局：
 

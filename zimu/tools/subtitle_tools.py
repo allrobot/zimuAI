@@ -1,0 +1,2092 @@
+# -*- coding: utf-8 -*-
+"""字幕生成工具模块 - 使用本地AI从视频/音频生成字幕文件"""
+import os
+import subprocess
+
+# 在导入 torch / faster-whisper / onnxruntime 之前设置环境变量，
+# 解决 Windows 下 libiomp5md.dll 被多次加载导致的 OMP Error #15
+# （PyTorch 与 onnxruntime 各自静态链接了一份 OpenMP 运行时）
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+
+# GPU 运行时状态：架构不兼容时强制走 CPU，避免 cudaErrorNoKernelImageForDevice
+_CUDA_FORCE_CPU = False
+_GPU_INFO = None  # (name, major, minor) 或 None
+
+
+def _query_gpu_compute_cap():
+    """通过 nvidia-smi 查询 GPU 名称与 compute capability。
+
+    Returns:
+        (name, major, minor) 或 None（无 GPU / 查询失败）
+    """
+    try:
+        result = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=name,compute_cap",
+             "--format=csv,noheader,nounits"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        line = result.stdout.strip().splitlines()[0]
+        # 格式: "NVIDIA GeForce RTX 3080, 8.6"
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            return None
+        name = parts[0]
+        cap_parts = parts[1].split(".")
+        major = int(cap_parts[0])
+        minor = int(cap_parts[1]) if len(cap_parts) > 1 else 0
+        return (name, major, minor)
+    except Exception:
+        return None
+
+
+def _setup_cuda_runtime():
+    """配置 CUDA 运行时环境，兼容 GTX 960 ~ RTX 50 系列显卡。
+
+    做两件事（必须在导入 torch / ctranslate2 / faster_whisper 之前调用）：
+      1. 选定系统已安装的 CUDA toolkit，把其 bin 目录前置到 PATH、
+         CUDA_PATH 指向它，避免多版本 CUDA 共存时加载到错误 DLL
+         （例如 CTranslate2 4.x wheel 基于 CUDA 12.x 编译，但系统
+         CUDA_PATH 指向 13.x 时会触发 cudaErrorNoKernelImageForDevice）。
+         优先级：CUDA 12.x（CTranslate2 4.x 目标版本，12.8 起支持
+         Blackwell sm_120）> CUDA 11.x（配合旧版 ctranslate2 3.x，
+         支持 Maxwell/Kepler）。
+      2. 检测 GPU compute capability，若架构不被所选 CUDA 支持
+         （如 GTX 960 = sm_52 在 CUDA 12 下无 kernel image），
+         置 _CUDA_FORCE_CPU=True，由 transcribe_audio 回退 CPU。
+    """
+    global _CUDA_FORCE_CPU, _GPU_INFO
+
+    _GPU_INFO = _query_gpu_compute_cap()
+
+    cuda_root = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+    if not os.path.isdir(cuda_root):
+        # 系统未装 CUDA toolkit（如独立发布包自带 CUDA DLL），
+        # 仅做 GPU 架构兼容性判断
+        _decide_force_cpu(preferred_major=None)
+        return
+
+    # 扫描所有已安装的 CUDA 版本
+    versions = []  # [(major, minor, bin_dir), ...]
+    for name in os.listdir(cuda_root):
+        if not name.startswith("v"):
+            continue
+        parts = name[1:].split(".")
+        if len(parts) < 2:
+            continue
+        try:
+            major, minor = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        bin_dir = os.path.join(cuda_root, name, "bin")
+        if os.path.isdir(bin_dir):
+            versions.append((major, minor, bin_dir))
+
+    # CTranslate2 4.x wheel 基于 CUDA 12.x 编译 → 优先 12.x
+    cuda12 = [v for v in versions if v[0] == 12]
+    if cuda12:
+        cuda12.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        chosen = cuda12[0]
+    else:
+        # 无 12.x 时回退 11.x（老显卡 + 旧版 ctranslate2 场景）
+        cuda11 = [v for v in versions if v[0] == 11]
+        if cuda11:
+            cuda11.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            chosen = cuda11[0]
+        else:
+            _decide_force_cpu(preferred_major=None)
+            return
+
+    _, _, chosen_bin = chosen
+    chosen_root = os.path.dirname(chosen_bin)
+    chosen_major = chosen[0]
+
+    # 强制 CUDA_PATH + PATH 前置，移除其他 CUDA toolkit bin 路径避免污染
+    os.environ["CUDA_PATH"] = chosen_root
+    current_path = os.environ.get("PATH", "")
+    entries = current_path.split(os.pathsep) if current_path else []
+    entries = [p for p in entries
+               if not (p.lower().startswith(cuda_root.lower())
+                       and os.path.basename(p).lower() == "bin")]
+    os.environ["PATH"] = chosen_bin + os.pathsep + os.pathsep.join(entries)
+
+    _decide_force_cpu(preferred_major=chosen_major)
+
+
+def _decide_force_cpu(preferred_major):
+    """根据 GPU 架构与所选 CUDA 大版本决定是否强制 CPU。
+
+    CUDA 12.0 起移除了 sm_35/37/50/52/53（Kepler、第一代 Maxwell），
+    因此 GTX 960 (sm_52) 在 CUDA 12 下无 GPU kernel，必须回退 CPU。
+    CUDA 11.x 仍支持 sm_52，故仅当 12.x 被选中且 arch < sm_60 时回退。
+    """
+    global _CUDA_FORCE_CPU
+    if _GPU_INFO is None:
+        # 查不到 GPU 信息（如 nvidia-smi 不可用），不强制 CPU，
+        # 让运行时自行尝试，失败再由上层处理
+        _CUDA_FORCE_CPU = False
+        return
+
+    _, major, minor = _GPU_INFO
+    if preferred_major == 12 and (major, minor) < (6, 0):
+        # sm < 60（Maxwell 及更早）在 CUDA 12 下无 kernel image
+        _CUDA_FORCE_CPU = True
+    else:
+        _CUDA_FORCE_CPU = False
+
+
+_setup_cuda_runtime()
+
+import sys
+import json
+import time
+import signal
+import tempfile
+import re
+from pathlib import Path
+from typing import List, Dict, Optional, Tuple
+from dataclasses import dataclass
+
+try:
+    from tools.subtitle_filter import clean_segments, load_filter_config
+except ImportError:  # 以单文件方式导入 tools 目录时
+    from subtitle_filter import clean_segments, load_filter_config
+
+# faster_whisper 将在需要时进行懒加载，避免模块导入时崩溃主程序
+
+# 缓存已加载的 Whisper 模型，避免批量处理时重复加载
+_whisper_model_cache = {}
+_faster_whisper_module = None
+
+# 全局变量用于信号处理
+interrupted = False
+
+def signal_handler(signum, frame):
+    """处理中断信号，实现优雅退出"""
+    global interrupted
+    interrupted = True
+    print("\n⚠️  已中断！正在清理...")
+    sys.exit(1)
+
+# 设置信号处理
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
+
+
+# ==================== 日志系统 ====================
+
+class SubtitleLog:
+    """字幕生成日志管理类"""
+    
+    LOG_FILE = ".subtitle_log.json"
+    
+    def __init__(self, directory: str):
+        """初始化日志系统
+        
+        Args:
+            directory: 日志文件所在目录
+        """
+        self.log_path = Path(directory) / self.LOG_FILE
+        self.data = self._load()
+    
+    def _load(self) -> Dict[str, Dict]:
+        """加载日志文件"""
+        if self.log_path.exists():
+            try:
+                with open(self.log_path, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+        return {}
+    
+    def _save(self):
+        """保存日志文件"""
+        try:
+            with open(self.log_path, 'w', encoding='utf-8') as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"警告：保存日志失败: {e}")
+    
+    def get_status(self, video_path: str) -> Optional[str]:
+        """获取视频文件的处理状态
+        
+        Args:
+            video_path: 视频文件的绝对路径
+            
+        Returns:
+            status: 'success'（成功）、'failed'（失败）或 None（未处理）
+        """
+        key = os.path.abspath(video_path)
+        entry = self.data.get(key)
+        return entry.get('status') if entry else None
+    
+    def set_status(self, video_path: str, status: str, error_msg: str = ""):
+        """设置视频文件的处理状态
+        
+        Args:
+            video_path: 视频文件的绝对路径
+            status: 'success' 或 'failed'
+            error_msg: 失败时的错误信息
+        """
+        key = os.path.abspath(video_path)
+        self.data[key] = {
+            'status': status,
+            'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'error': error_msg
+        }
+        self._save()
+    
+    def is_failed(self, video_path: str) -> bool:
+        """检查视频是否之前处理失败
+        
+        Args:
+            video_path: 视频文件的绝对路径
+            
+        Returns:
+            True 表示之前处理失败，应跳过
+        """
+        return self.get_status(video_path) == 'failed'
+    
+    def is_success(self, video_path: str) -> bool:
+        """检查视频是否之前处理成功
+        
+        Args:
+            video_path: 视频文件的绝对路径
+            
+        Returns:
+            True 表示之前处理成功，应跳过
+        """
+        return self.get_status(video_path) == 'success'
+    
+    def get_failed_count(self) -> int:
+        """获取失败记录数量"""
+        return sum(1 for entry in self.data.values() if entry.get('status') == 'failed')
+    
+    def get_success_count(self) -> int:
+        """获取成功记录数量"""
+        return sum(1 for entry in self.data.values() if entry.get('status') == 'success')
+
+
+@dataclass
+class SubtitleSegment:
+    """字幕片段数据类"""
+    start: float  # 开始时间（秒）
+    end: float    # 结束时间（秒）
+    text: str     # 文本内容
+
+
+# 语言名称映射（用于显示）
+LANGUAGE_NAMES = {
+    "en": "英语",
+    "zh": "中文",
+    "ja": "日语",
+    "ko": "韩语",
+    "fr": "法语",
+    "de": "德语",
+    "es": "西班牙语",
+    "it": "意大利语",
+    "ru": "俄语",
+    "pt": "葡萄牙语",
+    "nl": "荷兰语",
+    "pl": "波兰语",
+    "tr": "土耳其语",
+    "vi": "越南语",
+    "th": "泰语",
+    "id": "印尼语",
+    "ms": "马来语",
+    "hi": "印地语",
+    "ar": "阿拉伯语",
+    "he": "希伯来语",
+    "cs": "捷克语",
+    "sk": "斯洛伐克语",
+    "hu": "匈牙利语",
+    "ro": "罗马尼亚语",
+    "uk": "乌克兰语",
+    "sv": "瑞典语",
+    "da": "丹麦语",
+    "no": "挪威语",
+    "fi": "芬兰语",
+    "el": "希腊语",
+    "bg": "保加利亚语",
+    "hr": "克罗地亚语",
+    "sr": "塞尔维亚语",
+    "sl": "斯洛文尼亚语",
+    "et": "爱沙尼亚语",
+    "lv": "拉脱维亚语",
+    "lt": "立陶宛语",
+    "fa": "波斯语",
+    "ur": "乌尔都语",
+    "bn": "孟加拉语",
+    "ta": "泰米尔语",
+    "te": "泰卢固语",
+    "ml": "马拉雅拉姆语",
+    "kn": "卡纳达语",
+    "mr": "马拉地语",
+    "ne": "尼泊尔语",
+    "si": "僧伽罗语",
+    "km": "高棉语",
+    "lo": "老挝语",
+    "my": "缅甸语",
+    "tl": "他加禄语",
+    "jw": "爪哇语",
+    "su": "巽他语",
+    "ca": "加泰罗尼亚语",
+    "eu": "巴斯克语",
+    "gl": "加利西亚语",
+    "cy": "威尔士语",
+    "ga": "爱尔兰语",
+    "is": "冰岛语",
+    "mk": "马其顿语",
+    "sq": "阿尔巴尼亚语",
+    "bs": "波斯尼亚语",
+    "mt": "马耳他语",
+    "az": "阿塞拜疆语",
+    "uz": "乌兹别克语",
+    "kk": "哈萨克语",
+    "ky": "吉尔吉斯语",
+    "tg": "塔吉克语",
+    "tk": "土库曼语",
+    "mn": "蒙古语",
+    "zh-CN": "简体中文",
+    "zh-TW": "繁体中文",
+    "zh-YUE": "粤语",
+}
+
+
+def print_supported_languages():
+    """打印支持的语言列表"""
+    print("\n" + "="*60)
+    print("支持的语言 (Whisper)")
+    print("="*60)
+    print(f"{'代码':<10} {'语言名称':<20}")
+    print("-"*30)
+    for code in sorted(LANGUAGE_NAMES.keys()):
+        print(f"{code:<10} {LANGUAGE_NAMES[code]:<20}")
+    print("-"*30)
+    print(f"总计: {len(LANGUAGE_NAMES)} 种语言")
+
+
+def check_ffmpeg() -> bool:
+    """检查 FFmpeg 是否可用"""
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        return result.returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def format_timestamp(seconds: float, fmt: str = "srt") -> str:
+    """格式化时间戳
+    
+    Args:
+        seconds: 秒数
+        fmt: 格式类型 (srt, vtt, ass)
+    
+    Returns:
+        格式化的时间戳字符串
+    """
+    if fmt.lower() == "srt":
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        millis = int((seconds % 1) * 1000)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+    elif fmt.lower() == "vtt":
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        millis = int((seconds % 1) * 1000)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+    elif fmt.lower() == "ass":
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        centisecs = int((seconds % 1) * 100)
+        return f"{hours}:{minutes:02d}:{secs:02d}.{centisecs:02d}"
+    return f"{seconds:.3f}"
+
+
+def post_process_transcript(text: str) -> str:
+    """后处理转录文本"""
+    if not text:
+        return ""
+    
+    # 移除多余空格
+    text = re.sub(r'\s+', ' ', text).strip()
+    
+    # 在标点符号后添加空格（如果缺失）
+    text = re.sub(r'([.!?,;:])([^\s])', r'\1 \2', text)
+    
+    # 修复常见错误
+    replacements = {
+        " .": "。",
+        " ,": "，",
+        " !": "！",
+        " ?": "？",
+        " :": "：",
+        " ;": "；",
+    }
+    
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    
+    return text
+
+
+def extract_audio(input_path: str, output_path: str) -> bool:
+    """从视频或音频文件中提取音频
+    
+    Args:
+        input_path: 输入文件路径
+        output_path: 输出音频文件路径
+    
+    Returns:
+        成功返回 True，失败返回 False
+    """
+    # 检查输入文件是否存在
+    if not os.path.exists(input_path):
+        print(f"   ❌ 输入文件不存在: {input_path}")
+        return False
+    
+    print(f"   正在提取音频...")
+    
+    try:
+        # 使用 ffmpeg 提取音频
+        cmd = [
+            "ffmpeg",
+            "-y",  # 覆盖输出文件
+            "-i", input_path,
+            "-vn",  # 禁用视频
+            "-acodec", "pcm_s16le",  # 音频编码
+            "-ar", "16000",  # 采样率 16kHz
+            "-ac", "1",  # 单声道
+            output_path
+        ]
+        
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        
+        if result.returncode != 0:
+            print(f"   错误：FFmpeg 提取音频失败")
+            try:
+                # 提取真正的错误信息（搜索关键词行）
+                stderr_text = result.stderr if isinstance(result.stderr, str) else result.stderr.decode('utf-8', errors='ignore')
+                error_lines = []
+                keywords = ['error', 'Error', 'invalid', 'failed', 'Unable', 'not found', 'does not']
+                for line in stderr_text.split('\n'):
+                    if any(kw.lower() in line.lower() for kw in keywords):
+                        error_lines.append(line.strip())
+                
+                if error_lines:
+                    # 显示最后几条错误信息
+                    error_msg = '\n'.join(error_lines[-3:])
+                    print(f"   错误信息: {error_msg[:500]}")
+                else:
+                    # 如果没找到关键词，显示 stderr 的最后部分
+                    lines = stderr_text.strip().split('\n')
+                    if lines:
+                        print(f"   错误信息: {lines[-1][:200]}")
+            except:
+                pass
+            return False
+        
+        print(f"   ✅ 音频提取完成")
+        return True
+        
+    except Exception as e:
+        print(f"   错误：提取音频时发生异常: {e}")
+        return False
+
+
+def transcribe_audio(
+    audio_path: str,
+    model_size: str = "medium",
+    device: str = "auto",
+    language: Optional[str] = None,
+    task: str = "transcribe",
+    verbose: bool = True,
+    vad_min_silence_duration_ms: int = 2000,
+    vad_threshold: float = 0.5,
+    condition_on_previous_text: bool = True,
+    no_speech_threshold: float = 0.6,
+    log_prob_threshold: float = -1.0,
+    temperature: float = 0.0,
+    vad_min_speech_duration_ms: int = 250,
+    vad_speech_pad_ms: int = 400
+) -> Tuple[List[SubtitleSegment], float, float]:
+    """使用 Faster-Whisper 进行音频转录
+    
+    Args:
+        audio_path: 音频文件路径
+        model_size: 模型大小 (tiny, base, small, medium, large-v3)
+        device: 设备 (auto, cpu, cuda)
+        language: 语言代码，如果为 None 则自动检测
+        task: 任务类型 (transcribe 或 translate)
+        verbose: 是否打印详细信息
+        vad_*: VAD 参数
+    
+    Returns:
+        (segments, audio_duration, transcription_time)
+    """
+    # 检查音频文件是否存在
+    if not os.path.exists(audio_path):
+        print(f"   ❌ 音频文件不存在: {audio_path}")
+        raise FileNotFoundError(f"音频文件不存在: {audio_path}")
+    
+    start_time = time.time()
+    
+    # 懒加载 faster_whisper 模块（仅首次调用时导入）
+    global _faster_whisper_module
+    if _faster_whisper_module is None:
+        try:
+            from faster_whisper import WhisperModel
+            _faster_whisper_module = WhisperModel
+        except ImportError:
+            print("错误：faster-whisper 未安装。")
+            print("请使用以下命令安装：pip install faster-whisper")
+            raise ImportError("faster-whisper 未安装")
+    WhisperModel = _faster_whisper_module
+    
+    # 自动选择设备
+    if device == "auto":
+        if _CUDA_FORCE_CPU:
+            # GPU 架构不被当前 CUDA 支持（如 GTX 960 sm_52 + CUDA 12），
+            # 直接走 CPU，避免加载模型时才崩溃
+            if verbose and _GPU_INFO:
+                name, major, minor = _GPU_INFO
+                print(f"   ⚠️ GPU {name} (sm_{major}{minor}) 在当前 CUDA 下无 kernel，回退 CPU")
+            device = "cpu"
+        else:
+            try:
+                import torch
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+            except ImportError:
+                device = "cpu"
+    
+    # 使用缓存的模型，避免批量处理时重复加载
+    # 缓存键：(model_size, device, compute_type)
+    compute_type = "int8" if device == "cpu" else "float16"
+    cache_key = (model_size, device, compute_type)
+    
+    if cache_key not in _whisper_model_cache:
+        if verbose:
+            print(f"\n🚀 正在加载 Whisper {model_size} 模型 (设备: {device})...")
+        try:
+            _whisper_model_cache[cache_key] = WhisperModel(
+                model_size,
+                device=device,
+                compute_type=compute_type
+            )
+        except Exception as e:
+            print(f"错误：加载模型失败: {e}")
+            raise
+    else:
+        if verbose:
+            print(f"\n⚡ 使用已加载的 Whisper {model_size} 模型 (设备: {device})...")
+    
+    model = _whisper_model_cache[cache_key]
+    
+    # 获取音频时长
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "json", audio_path],
+            capture_output=True,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        audio_duration = 0
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            audio_duration = float(data.get("format", {}).get("duration", 0))
+    except Exception:
+        audio_duration = 0
+    
+    if verbose:
+        print(f"   音频时长: {format_timestamp(audio_duration)} ({audio_duration:.1f}秒)")
+        print(f"   正在转录音频...")
+    
+    # 运行转录
+    try:
+        segments, info = model.transcribe(
+            audio_path,
+            language=language,
+            task=task,
+            beam_size=5,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters=dict(
+                min_silence_duration_ms=vad_min_silence_duration_ms,
+                threshold=vad_threshold,
+                min_speech_duration_ms=vad_min_speech_duration_ms,
+                speech_pad_ms=vad_speech_pad_ms
+            ),
+            condition_on_previous_text=condition_on_previous_text,
+            no_speech_threshold=no_speech_threshold,
+            log_prob_threshold=log_prob_threshold,
+            temperature=temperature,
+        )
+        
+        # 收集结果
+        result_segments = []
+        for seg in segments:
+            text = post_process_transcript(seg.text)
+            if text:
+                result_segments.append(SubtitleSegment(
+                    start=seg.start,
+                    end=seg.end,
+                    text=text
+                ))
+        
+        transcription_time = time.time() - start_time
+        
+        if verbose:
+            print(f"   ✅ 转录完成！")
+            print(f"   检测到语言: {LANGUAGE_NAMES.get(info.language, info.language)} ({info.language})")
+            print(f"   生成 {len(result_segments)} 个片段")
+            print(f"   转录耗时: {transcription_time:.1f}秒")
+        
+        return result_segments, audio_duration, transcription_time
+        
+    except Exception as e:
+        print(f"错误：转录失败: {e}")
+        raise
+
+
+def parse_timestamp(timestamp: str) -> float:
+    """解析 SRT 时间戳
+    
+    Args:
+        timestamp: 时间戳字符串 (HH:MM:SS,mmm)
+    
+    Returns:
+        秒数
+    """
+    match = re.match(r'(\d{2}):(\d{2}):(\d{2})[,.](\d{3})', timestamp)
+    if not match:
+        return 0.0
+    hours, minutes, seconds, millis = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000
+
+
+def parse_srt(srt_path: Path) -> Optional[List[SubtitleSegment]]:
+    """解析 SRT 文件
+    
+    Args:
+        srt_path: SRT 文件路径
+    
+    Returns:
+        字幕片段列表，失败返回 None
+    """
+    try:
+        segments = []
+        with open(srt_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        
+        # 按空行分割
+        blocks = re.split(r'\n\s*\n', content.strip())
+        
+        for block in blocks:
+            lines = block.strip().split('\n')
+            if len(lines) < 3:
+                continue
+            
+            # 解析时间行
+            time_match = re.match(
+                r'(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})',
+                lines[1]
+            )
+            if not time_match:
+                continue
+            
+            start = parse_timestamp(time_match.group(1))
+            end = parse_timestamp(time_match.group(2))
+            text = '\n'.join(lines[2:])  # 支持多行字幕
+            
+            segments.append(SubtitleSegment(start=start, end=end, text=text))
+        
+        return segments if segments else None
+        
+    except Exception as e:
+        print(f"解析 SRT 文件失败: {e}")
+        return None
+
+
+def get_potential_output_paths(input_path: Path, args) -> List[Path]:
+    """获取潜在输出路径列表
+    
+    Args:
+        input_path: 输入文件路径
+        args: 命令行参数
+    
+    Returns:
+        可能的输出文件路径列表
+    """
+    outputs = []
+    formats = [".srt", ".vtt", ".ass", ".sub", ".txt", ".json"]
+    
+    for fmt in formats:
+        outputs.append(input_path.with_suffix(fmt))
+    
+    return outputs
+
+
+def detect_fps(input_path: str) -> float:
+    """检测视频帧率
+    
+    Args:
+        input_path: 视频文件路径
+    
+    Returns:
+        帧率（默认 25.0）
+    """
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=r_frame_rate", "-of", "json", input_path],
+            capture_output=True,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            fps_str = data.get("streams", [{}])[0].get("r_frame_rate", "25/1")
+            if '/' in fps_str:
+                num, denom = map(float, fps_str.split('/'))
+                return num / denom if denom != 0 else 25.0
+        
+    except Exception:
+        pass
+    
+    return 25.0
+
+
+def check_existing_subtitles(input_path: str) -> bool:
+    """检查输入文件是否包含字幕流
+    
+    Args:
+        input_path: 输入文件路径
+    
+    Returns:
+        是否包含字幕流
+    """
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "s",
+             "-show_entries", "stream=index:codec_type", "-of", "json", input_path],
+            capture_output=True,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            streams = data.get("streams", [])
+            return any(s.get("codec_type") == "subtitle" for s in streams)
+        
+    except Exception:
+        pass
+    
+    return False
+
+
+def extract_subtitle(input_path: str, output_path: str) -> bool:
+    """从视频文件中提取字幕流
+    
+    Args:
+        input_path: 输入视频路径
+        output_path: 输出字幕文件路径
+    
+    Returns:
+        成功返回 True
+    """
+    try:
+        ext = Path(output_path).suffix.lower()
+        
+        if ext == ".srt":
+            codec = "srt"
+        elif ext == ".vtt":
+            codec = "webvtt"
+        elif ext == ".ass" or ext == ".ssa":
+            codec = "ass"
+        else:
+            codec = "srt"
+        
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", input_path,
+            "-map", "0:s:0",
+            "-c:s", codec,
+            output_path
+        ]
+        
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        
+        return result.returncode == 0
+        
+    except Exception:
+        return False
+
+
+# ==================== 字幕格式生成函数 ====================
+
+def generate_srt(segments: List[SubtitleSegment], output_path: str) -> bool:
+    """生成 SRT 格式字幕文件
+    
+    Args:
+        segments: 字幕片段列表
+        output_path: 输出文件路径
+    
+    Returns:
+        成功返回 True
+    """
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            for i, seg in enumerate(segments, 1):
+                start = format_timestamp(seg.start, "srt")
+                end = format_timestamp(seg.end, "srt")
+                f.write(f"{i}\n")
+                f.write(f"{start} --> {end}\n")
+                f.write(f"{seg.text}\n")
+                f.write("\n")
+        return True
+    except Exception as e:
+        print(f"生成 SRT 文件失败: {e}")
+        return False
+
+
+def generate_vtt(segments: List[SubtitleSegment], output_path: str) -> bool:
+    """生成 WebVTT 格式字幕文件"""
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write("WEBVTT\n\n")
+            for seg in segments:
+                start = format_timestamp(seg.start, "vtt")
+                end = format_timestamp(seg.end, "vtt")
+                f.write(f"{start} --> {end}\n")
+                f.write(f"{seg.text}\n\n")
+        return True
+    except Exception as e:
+        print(f"生成 VTT 文件失败: {e}")
+        return False
+
+
+def generate_ass(segments: List[SubtitleSegment], output_path: str) -> bool:
+    """生成 ASS 格式字幕文件"""
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            # ASS 头
+            f.write("[Script Info]\n")
+            f.write("Title: Generated by auto-subtitles\n")
+            f.write("ScriptType: v4.00+\n")
+            f.write("Collisions: Normal\n")
+            f.write("PlayDepth: 0\n\n")
+            
+            f.write("[V4+ Styles]\n")
+            f.write("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                   "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+                   "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+                   "Alignment, MarginL, MarginR, MarginV, Encoding\n")
+            f.write("Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+                   "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n")
+            
+            f.write("[Events]\n")
+            f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            
+            for seg in segments:
+                start = format_timestamp(seg.start, "ass")
+                end = format_timestamp(seg.end, "ass")
+                text = seg.text.replace('\n', '\\N')
+                f.write(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{text}\n")
+        
+        return True
+    except Exception as e:
+        print(f"生成 ASS 文件失败: {e}")
+        return False
+
+
+def generate_sub(segments: List[SubtitleSegment], output_path: str, fps: float = 25.0) -> bool:
+    """生成 MicroDVD 格式字幕文件"""
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            for seg in segments:
+                start_frame = int(seg.start * fps)
+                end_frame = int(seg.end * fps)
+                text = seg.text.replace('\n', '|')
+                f.write(f"{{{start_frame}}}{{{end_frame}}}{text}\n")
+        return True
+    except Exception as e:
+        print(f"生成 SUB 文件失败: {e}")
+        return False
+
+
+def generate_ssa(segments: List[SubtitleSegment], output_path: str) -> bool:
+    """生成 SSA v4 字幕文件（结构与 ASS 相同，仅版本号与样式段名不同）"""
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write("[Script Info]\n")
+            f.write("Title: Generated by auto-subtitles\n")
+            f.write("ScriptType: v4.00\n")
+            f.write("Collisions: Normal\n")
+            f.write("PlayDepth: 0\n\n")
+
+            f.write("[V4 Styles]\n")
+            f.write("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                   "TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, "
+                   "Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\n")
+            f.write("Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+                   "0,0,1,2,2,2,10,10,10,0,1\n\n")
+
+            f.write("[Events]\n")
+            f.write("Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+            for seg in segments:
+                start = format_timestamp(seg.start, "ass")
+                end = format_timestamp(seg.end, "ass")
+                text = seg.text.replace('\n', r'\N')
+                f.write(f"Dialogue: Marked=0,{start},{end},Default,,0,0,0,,{text}\n")
+        return True
+    except Exception as e:
+        print(f"生成 SSA 文件失败: {e}")
+        return False
+
+
+def generate_idx(segments: List[SubtitleSegment], output_path: str, fps: float = 25.0) -> bool:
+    """生成 .idx 字幕索引，并在同目录写出同名 .sub（MicroDVD 文本）。
+
+    .idx 本身只是索引，画面字幕数据在同名 .sub 里，两个文件需要放在一起使用。
+    """
+    try:
+        index_path = Path(output_path)
+        sub_path = index_path.with_suffix(".sub")
+        if not generate_sub(segments, str(sub_path), fps):
+            return False
+        with open(index_path, 'w', encoding='utf-8') as f:
+            f.write("# 字幕索引（配合同名 .sub 使用）\n")
+            f.write("[MetaData]\n")
+            f.write("Format=MicroDVD\n")
+            f.write(f"FPS={fps:.3f}\n")
+            f.write(f"File={sub_path.name}\n")
+            f.write(f"Cues={len(segments)}\n\n")
+            f.write("[Index]\n")
+            for number, seg in enumerate(segments, 1):
+                start = format_timestamp(seg.start, "srt")
+                end = format_timestamp(seg.end, "srt")
+                f.write(f"#{number:04d} {start} --> {end}\n")
+        return True
+    except Exception as e:
+        print(f"生成 IDX 文件失败: {e}")
+        return False
+
+
+def generate_txt(segments: List[SubtitleSegment], output_path: str) -> bool:
+    """生成纯文本格式字幕文件"""
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            for seg in segments:
+                f.write(f"{seg.text}\n")
+        return True
+    except Exception as e:
+        print(f"生成 TXT 文件失败: {e}")
+        return False
+
+
+def generate_json(segments: List[SubtitleSegment], output_path: str) -> bool:
+    """生成 JSON 格式字幕文件"""
+    try:
+        data = {
+            "segments": [
+                {
+                    "start": seg.start,
+                    "end": seg.end,
+                    "text": seg.text
+                }
+                for seg in segments
+            ]
+        }
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception as e:
+        print(f"生成 JSON 文件失败: {e}")
+        return False
+
+
+def generate_output(segments: List[SubtitleSegment], output_path: str, format: str = "srt", fps: float = 25.0) -> bool:
+    """根据格式生成字幕文件
+    
+    Args:
+        segments: 字幕片段列表
+        output_path: 输出文件路径
+        format: 输出格式 (srt, vtt, ass, ssa, sub, idx, txt, json)
+        fps: SUB/IDX 格式的帧率
+    
+    Returns:
+        成功返回 True
+    """
+    format = format.lower()
+    
+    generators = {
+        "srt": generate_srt,
+        "vtt": generate_vtt,
+        "ass": generate_ass,
+        "ssa": generate_ssa,
+        "sub": lambda s, p: generate_sub(s, p, fps),
+        "idx": lambda s, p: generate_idx(s, p, fps),
+        "txt": generate_txt,
+        "json": generate_json,
+    }
+    
+    generator = generators.get(format, generate_srt)
+    success = generator(segments, output_path)
+    
+    if success:
+        print(f"   ✅ 已保存: {output_path}")
+    
+    return success
+
+
+# ==================== 批量处理函数 ====================
+
+def get_video_files(directory: str, extensions: List[str] = None) -> List[Path]:
+    """递归获取目录下所有视频文件
+    
+    Args:
+        directory: 目录路径
+        extensions: 视频文件扩展名列表
+    
+    Returns:
+        视频文件路径列表
+    """
+    if extensions is None:
+        extensions = [
+            ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v",
+            ".mpg", ".mpeg", ".3gp", ".ts", ".mts", ".m2ts", ".wmv", ".ogv"
+        ]
+    
+    video_files = []
+    directory_path = Path(directory)
+    
+    for ext in extensions:
+        video_files.extend(directory_path.rglob(f"*{ext}"))
+        video_files.extend(directory_path.rglob(f"*{ext.upper()}"))
+    
+    # 去重并排序
+    return sorted(set(video_files))
+
+
+def process_single_video(
+    video_path: Path,
+    language: Optional[str],
+    model_size: str = "medium",
+    device: str = "auto",
+    output_format: str = "srt",
+    verbose: bool = True,
+    subtitle_log: Optional[SubtitleLog] = None
+) -> bool:
+    """处理单个视频文件
+    
+    Args:
+        video_path: 视频文件路径
+        language: 语言代码（None 表示自动检测）
+        model_size: 模型大小
+        device: 设备类型
+        output_format: 输出格式
+        verbose: 是否打印详细信息
+        subtitle_log: 日志对象
+    
+    Returns:
+        成功返回 True
+    """
+    # 检查视频文件是否存在
+    if not video_path.exists():
+        error_msg = f"视频文件不存在: {video_path}"
+        if verbose:
+            print(f"\n{'='*60}")
+            print(f"跳过: {video_path.name}")
+            print(f"{'='*60}")
+            print(f"   ❌ {error_msg}")
+        if subtitle_log:
+            subtitle_log.set_status(str(video_path), 'failed', error_msg)
+        return False
+    
+    # 检查是否已存在字幕文件（任意格式）
+    output_path = video_path.with_suffix(f".{output_format}")
+    if has_external_subtitle(video_path):
+        if verbose:
+            print(f"\n{'='*60}")
+            print(f"跳过: {video_path.name}")
+            print(f"{'='*60}")
+            print(f"   ⏭️ 已存在字幕文件")
+        # 记录成功日志（即使是跳过，也算成功状态）
+        if subtitle_log:
+            subtitle_log.set_status(str(video_path), 'success')
+        return True
+    
+    # 检查日志中是否之前处理失败
+    if subtitle_log and subtitle_log.is_failed(str(video_path)):
+        if verbose:
+            print(f"\n{'='*60}")
+            print(f"跳过: {video_path.name}")
+            print(f"{'='*60}")
+            print(f"   ⏭️ 之前处理失败，已跳过")
+        return True
+    
+    # 检查日志中是否之前处理成功
+    if subtitle_log and subtitle_log.is_success(str(video_path)):
+        if verbose:
+            print(f"\n{'='*60}")
+            print(f"跳过: {video_path.name}")
+            print(f"{'='*60}")
+            print(f"   ⏭️ 之前已处理成功，已跳过")
+        return True
+    
+    if verbose:
+        print(f"\n{'='*60}")
+        print(f"处理: {video_path.name}")
+        print(f"{'='*60}")
+    
+    process_start_time = time.time()
+    
+    # 检查 FFmpeg
+    if not check_ffmpeg():
+        error_msg = "FFmpeg 未安装"
+        if verbose:
+            print(f"错误：{error_msg}")
+            # print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+        if subtitle_log:
+            subtitle_log.set_status(str(video_path), 'failed', error_msg)
+        return False
+    
+    # 创建临时目录
+    with tempfile.TemporaryDirectory() as temp_dir:
+        audio_path = os.path.join(temp_dir, "audio.wav")
+        
+        # 提取音频
+        if not extract_audio(str(video_path), audio_path):
+            error_msg = "提取音频失败"
+            if verbose:
+                print(f"错误：{error_msg}")
+                print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+            if subtitle_log:
+                subtitle_log.set_status(str(video_path), 'failed', error_msg)
+            return False
+        
+        # 转录
+        try:
+            segments, audio_duration, transcription_time = transcribe_audio(
+                audio_path,
+                model_size=model_size,
+                device=device,
+                language=language,
+                task="transcribe",
+                verbose=verbose
+            )
+        except Exception as e:
+            error_msg = f"转录失败: {str(e)}"
+            if verbose:
+                print(f"错误：{error_msg}")
+                print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+            if subtitle_log:
+                subtitle_log.set_status(str(video_path), 'failed', error_msg)
+            return False
+        
+        if not segments:
+            error_msg = "❌未检测到语音"
+            if verbose:
+                print(f"   {error_msg}")
+                print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+            if subtitle_log:
+                subtitle_log.set_status(str(video_path), 'failed', error_msg)
+            return False
+        
+        # 正则清洗 + 逐行/逐句投票：过滤 mmm / ii / 啊啊啊 之类无意义内容
+        segments, filter_stats, filter_verdict = clean_segments(segments, "asr", load_filter_config())
+        if verbose and filter_stats["removed"]:
+            print(f"   筛选：删除 {filter_stats['removed']} 行，改写 {filter_stats['rewritten']} 行")
+        if not segments or not filter_verdict["valid"]:
+            error_msg = f"字幕内容无效（{filter_verdict['reason'] or '全部被筛除'}），已跳过"
+            if verbose:
+                print(f"   {error_msg}")
+                print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+            if subtitle_log:
+                subtitle_log.set_status(str(video_path), 'failed', error_msg)
+            return False
+
+        # 生成字幕文件（output_path 在函数开头已定义）
+        subtitle_fps = detect_fps(str(video_path)) if output_format in ("sub", "idx") else 25.0
+        if generate_output(segments, str(output_path), format=output_format, fps=subtitle_fps):
+            if verbose:
+                print(f"   字幕文件: {output_path}")
+                print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+            if subtitle_log:
+                subtitle_log.set_status(str(video_path), 'success')
+            return True
+        else:
+            error_msg = "生成字幕文件失败"
+            if verbose:
+                print(f"错误：{error_msg}")
+                print(f"⏱️ 总耗时: {time.time() - process_start_time:.1f}秒")
+            if subtitle_log:
+                subtitle_log.set_status(str(video_path), 'failed', error_msg)
+            return False
+
+
+def generate_subtitles_batch(
+    directory: str,
+    language: Optional[str],
+    model_size: str = "medium",
+    device: str = "auto",
+    output_format: str = "srt",
+    verbose: bool = True
+) -> Tuple[int, int]:
+    """批量处理目录下的所有视频文件
+    
+    Args:
+        directory: 目录路径
+        language: 语言代码（None 表示自动检测）
+        model_size: 模型大小
+        device: 设备类型
+        output_format: 输出格式
+        verbose: 是否打印详细信息
+    
+    Returns:
+        (成功数量, 失败数量)
+    """
+    print(f"\n{'#'*60}")
+    print(f"批量生成字幕")
+    print(f"{'#'*60}")
+    print(f"目录: {directory}")
+    print(f"语言: {LANGUAGE_NAMES.get(language, '自动检测') if language else '自动检测'}")
+    print(f"模型: {model_size}")
+    print(f"格式: {output_format}")
+    print(f"{'#'*60}")
+    
+    # 初始化日志系统
+    subtitle_log = SubtitleLog(directory)
+    print(f"日志文件: {subtitle_log.log_path}")
+    print(f"之前成功: {subtitle_log.get_success_count()} 个")
+    print(f"之前失败: {subtitle_log.get_failed_count()} 个")
+    print(f"{'#'*60}")
+    
+    # 获取视频文件
+    video_files = get_video_files(directory)
+    
+    if not video_files:
+        print("未找到任何视频文件")
+        return 0, 0
+    
+    print(f"\n找到 {len(video_files)} 个视频文件\n")
+    
+    success_count = 0
+    fail_count = 0
+    skipped_count = 0
+    
+    for i, video_path in enumerate(video_files, 1):
+        print(f"\n[{i}/{len(video_files)}]", end=" ")
+        
+        try:
+            success = process_single_video(
+                video_path,
+                language=language,
+                model_size=model_size,
+                device=device,
+                output_format=output_format,
+                verbose=verbose,
+                subtitle_log=subtitle_log
+            )
+            
+            if success:
+                success_count += 1
+            else:
+                fail_count += 1
+                
+        except Exception as e:
+            print(f"错误：处理 {video_path.name} 时发生异常: {e}")
+            fail_count += 1
+    
+    # 打印统计
+    print(f"\n{'='*60}")
+    print(f"批量处理完成")
+    print(f"{'='*60}")
+    print(f"成功: {success_count}")
+    print(f"失败: {fail_count}")
+    print(f"总计处理: {success_count + fail_count}")
+    print(f"日志记录: {subtitle_log.get_success_count()} 成功, {subtitle_log.get_failed_count()} 失败")
+    print(f"{'='*60}")
+    
+    return success_count, fail_count
+
+
+# ==================== 交互界面函数 ====================
+
+QUICK_LANGUAGES = [
+    ("auto", "自动检测"),
+    ("zh", "中文"),
+    ("en", "英文"),
+    ("ja", "日语"),
+    ("other", "其它语言..."),
+]
+
+
+def select_language_interactive() -> str:
+    """交互式选择语言
+    
+    Returns:
+        语言代码字符串
+    """
+    print("\n" + "=" * 50)
+    print("选择音频语言")
+    print("=" * 50)
+    
+    for i, (code, name) in enumerate(QUICK_LANGUAGES, 1):
+        print(f"  {i}. {name}")
+    
+    print("  0. 返回上级")
+    print("=" * 50)
+    
+    while True:
+        choice = input("\n请输入选项编号 (0-5，默认1): ").strip() or "1"
+        
+        if choice == "0":
+            print("已取消操作")
+            raise SystemExit(0)
+        elif choice == "5":
+            return select_other_language()
+        elif choice in ["1", "2", "3", "4"]:
+            return QUICK_LANGUAGES[int(choice) - 1][0]
+        else:
+            print("无效选项，请重新输入")
+
+
+def select_other_language() -> str:
+    """从完整语言列表中选择语言
+    
+    Returns:
+        语言代码字符串
+    """
+    print("\n" + "=" * 50)
+    print("选择语言（完整列表）")
+    print("=" * 50)
+    
+    languages = sorted(LANGUAGE_NAMES.items())
+    page_size = 20
+    
+    for start in range(0, len(languages), page_size):
+        page = languages[start:start + page_size]
+        for i, (code, name) in enumerate(page, start + 1):
+            print(f"  {i:3d}. {code:<10} {name}")
+        
+        print(f"\n  0. 返回上级")
+        
+        if start + page_size < len(languages):
+            more = input("\n按回车继续查看更多，或输入编号选择: ").strip()
+            if more == "0":
+                print("返回上级菜单")
+                return select_language_interactive()
+            elif more and more.isdigit():
+                idx = int(more) - 1
+                if 0 <= idx < len(languages):
+                    return languages[idx][0]
+            elif more == "":
+                continue
+    
+    print("\n" + "=" * 50)
+    print("最终选择")
+    print("=" * 50)
+    
+    while True:
+        choice = input("请输入语言编号（输入0返回上级）: ").strip()
+        if choice == "0":
+            print("返回上级菜单")
+            return select_language_interactive()
+        elif choice.isdigit():
+            idx = int(choice) - 1
+            if 0 <= idx < len(languages):
+                return languages[idx][0]
+        elif choice == "":
+            print("请输入有效的编号")
+        else:
+            print("无效选项，请重新输入")
+
+
+def select_model_size() -> str:
+    """选择模型大小"""
+    print("\n" + "=" * 50)
+    print("选择 Whisper 模型大小")
+    print("=" * 50)
+    print("  1. tiny    (~1GB)   - 最快，质量最低")
+    print("  2. base    (~1GB)   - 快，质量较低")
+    print("  3. small   (~2GB)   - 中等速度，质量中等")
+    print("  4. medium  (~5GB)   - 较慢，质量较好")
+    print("  5. large-v3 (~13GB) - 最慢，质量最好")
+    print("=" * 50)
+    
+    model_map = {
+        "1": "tiny",
+        "2": "base",
+        "3": "small",
+        "4": "medium",
+        "5": "large-v3"
+    }
+    
+    while True:
+        choice = input("\n请输入选项编号 (1-5，默认5): ").strip() or "5"
+        if choice in model_map:
+            return model_map[choice]
+        print("无效选项，请重新输入")
+
+
+def select_output_format() -> str:
+    """选择输出格式（语音、画面识别共用）"""
+    print("\n" + "=" * 50)
+    print("选择字幕输出格式")
+    print("=" * 50)
+    print("  1. srt  - 最常用，兼容性最好（默认）")
+    print("  2. vtt  - WebVTT 格式")
+    print("  3. ass  - ASS 高级字幕格式")
+    print("  4. ssa  - SSA 高级字幕格式")
+    print("  5. sub  - MicroDVD 文本字幕（按视频帧率换算）")
+    print("  6. idx  - 索引文件，同时生成同名 .sub")
+    print("  7. txt  - 纯文本（无时间戳）")
+    print("  8. json - JSON 格式")
+    print("=" * 50)
+    
+    format_map = {
+        "1": "srt",
+        "2": "vtt",
+        "3": "ass",
+        "4": "ssa",
+        "5": "sub",
+        "6": "idx",
+        "7": "txt",
+        "8": "json",
+    }
+    
+    while True:
+        choice = input("\n请输入选项编号 (1-8，默认1): ").strip() or "1"
+        if choice in format_map:
+            return format_map[choice]
+        print("无效选项，请重新输入")
+
+
+def generate_subtitles_handler(directory: str, enable_pushplus: bool = False):
+    """字幕生成工具的处理函数"""
+    print("\n" + "=" * 60)
+    print("字幕生成工具")
+    print("=" * 60)
+    print(f"目录: {directory}")
+    print("=" * 60)
+    
+    language = select_language_interactive()
+    if language == "auto":
+        language = None
+    
+    lang_display = LANGUAGE_NAMES.get(language, "自动检测") if language else "自动检测"
+    print(f"\n已选择语言: {lang_display}")
+    
+    model_size = select_model_size()
+    print(f"已选择模型: {model_size}")
+    
+    output_format = select_output_format()
+    print(f"已选择格式: {output_format}")
+    
+    print("\n" + "=" * 60)
+    confirm = input("是否开始处理？(Y/N，默认Y): ").strip().lower() or "y"
+    if confirm not in ('y', 'yes'):
+        print("已取消操作")
+        return
+    
+    generate_subtitles_batch(
+        directory=directory,
+        language=language,
+        model_size=model_size,
+        device="auto",
+        output_format=output_format,
+        verbose=True
+    )
+
+
+# ==================== 主函数 ====================
+
+def main(
+    directory: str,
+    language: Optional[str],
+    model_size: str = "medium",
+    device: str = "auto",
+    output_format: str = "srt"
+):
+    """批量生成字幕的主函数
+    
+    Args:
+        directory: 要处理的目录路径
+        language: 语言代码（None 表示自动检测）
+        model_size: 模型大小
+        device: 设备类型
+        output_format: 输出格式
+    """
+    generate_subtitles_batch(
+        directory=directory,
+        language=language,
+        model_size=model_size,
+        device=device,
+        output_format=output_format,
+        verbose=True
+    )
+
+
+def has_external_subtitle(video_path: Path) -> bool:
+    """检查视频是否有外挂字幕文件
+    
+    Args:
+        video_path: 视频文件路径
+        
+    Returns:
+        是否存在匹配的外挂字幕文件
+    """
+    subtitle_extensions = [".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi", ".json", ".txt"]
+    
+    video_stem = video_path.stem
+    video_dir = video_path.parent
+    
+    for ext in subtitle_extensions:
+        subtitle_path = video_dir / (video_stem + ext)
+        if subtitle_path.exists():
+            return True
+    
+    return False
+
+
+def scan_and_organize_no_subtitle_videos(directory: str, enable_pushplus: bool = False):
+    """扫描目录下视频是否有字幕（内嵌或外挂），无字幕视频移到"无字幕"文件夹
+    
+    Args:
+        directory: 要扫描的目录路径
+        enable_pushplus: 是否启用推送通知（预留）
+    """
+    print("\n" + "=" * 60)
+    print("扫描无字幕视频并归类")
+    print("=" * 60)
+    print(f"目录: {directory}")
+    print("=" * 60)
+    
+    video_extensions = [
+        ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v",
+        ".mpg", ".mpeg", ".3gp", ".ts", ".mts", ".m2ts", ".ogv"
+    ]
+    
+    no_subtitle_folder = Path(directory) / "无字幕"
+    
+    video_files = []
+    directory_path = Path(directory)
+    
+    for ext in video_extensions:
+        video_files.extend(directory_path.glob(f"*{ext}"))
+        video_files.extend(directory_path.glob(f"*{ext.upper()}"))
+    
+    video_files = sorted(set(video_files))
+    
+    if not video_files:
+        print("未找到任何视频文件")
+        return
+    
+    print(f"\n找到 {len(video_files)} 个视频文件")
+    
+    videos_with_subtitle = []
+    videos_without_subtitle = []
+    
+    print("\n" + "-" * 60)
+    print("扫描结果:")
+    print("-" * 60)
+    
+    subtitle_keywords = ["字幕", "chs", "简体", "繁体", "中文", ".sub"]
+    
+    for video_path in video_files:
+        has_embedded = check_existing_subtitles(str(video_path))
+        has_external = has_external_subtitle(video_path)
+        
+        file_name_lower = video_path.name.lower()
+        has_subtitle_in_name = any(kw.lower() in file_name_lower for kw in subtitle_keywords)
+        
+        if has_embedded:
+            print(f"  ✅ {video_path.name} - 内嵌字幕")
+            videos_with_subtitle.append((video_path, "内嵌字幕"))
+        elif has_external:
+            print(f"  ✅ {video_path.name} - 外挂字幕")
+            videos_with_subtitle.append((video_path, "外挂字幕"))
+        elif has_subtitle_in_name:
+            print(f"  ✅ {video_path.name} - 文件名含字幕关键词")
+            videos_with_subtitle.append((video_path, "文件名含字幕关键词"))
+        else:
+            print(f"  ❌ {video_path.name} - 无字幕")
+            videos_without_subtitle.append(video_path)
+    
+    print("-" * 60)
+    print(f"\n有字幕: {len(videos_with_subtitle)} 个")
+    print(f"无字幕: {len(videos_without_subtitle)} 个")
+    
+    if videos_without_subtitle:
+        print(f"\n将移动 {len(videos_without_subtitle)} 个无字幕视频到: {no_subtitle_folder}")
+        
+        if not no_subtitle_folder.exists():
+            no_subtitle_folder.mkdir(parents=True)
+            print(f"已创建文件夹: {no_subtitle_folder}")
+        
+        moved_count = 0
+        for video_path in videos_without_subtitle:
+            try:
+                dest_path = no_subtitle_folder / video_path.name
+                video_path.rename(dest_path)
+                print(f"  ✓ 已移动: {video_path.name}")
+                moved_count += 1
+            except Exception as e:
+                print(f"  ✗ 移动失败: {video_path.name} - {e}")
+        
+        print(f"\n成功移动 {moved_count} 个文件")
+    else:
+        print("\n所有视频都有字幕，无需移动")
+
+
+def adjust_subtitle_timing(directory: str, enable_pushplus: bool = False):
+    """调整字幕时间 - 提前开始/结束显示
+    
+    Args:
+        directory: 要扫描的目录路径
+        enable_pushplus: 是否启用推送通知（预留）
+    """
+    print("\n" + "=" * 60)
+    print("调整字幕时间")
+    print("=" * 60)
+    print(f"目录: {directory}")
+    print("=" * 60)
+    
+    subtitle_extensions = [".srt", ".ass", ".ssa", ".vtt", ".sub"]
+    subtitle_files = []
+    directory_path = Path(directory)
+    
+    for ext in subtitle_extensions:
+        subtitle_files.extend(directory_path.glob(f"*{ext}"))
+        subtitle_files.extend(directory_path.glob(f"*{ext.upper()}"))
+    
+    subtitle_files = sorted(set(subtitle_files))
+    
+    if not subtitle_files:
+        print("未找到任何字幕文件")
+        return
+    
+    print(f"\n找到 {len(subtitle_files)} 个字幕文件:")
+    for idx, sf in enumerate(subtitle_files, 1):
+        print(f"  {idx}. {sf.name}")
+    
+    while True:
+        try:
+            choice = int(input(f"\n请选择要编辑的字幕文件 (1-{len(subtitle_files)}): "))
+            if 1 <= choice <= len(subtitle_files):
+                selected_file = subtitle_files[choice - 1]
+                break
+            print(f"请输入 1-{len(subtitle_files)} 之间的数字")
+        except ValueError:
+            print("请输入有效的数字")
+    
+    print(f"\n选择的文件: {selected_file.name}")
+    
+    while True:
+        try:
+            advance_start = float(input("字幕提前多少秒开始显示 (正数为提前): "))
+            break
+        except ValueError:
+            print("请输入有效的数字")
+    
+    while True:
+        try:
+            advance_end = float(input("字幕提前多少秒结束显示 (正数为提前): "))
+            break
+        except ValueError:
+            print("请输入有效的数字")
+    
+    print(f"\n正在调整: 提前 {advance_start} 秒开始，提前 {advance_end} 秒结束")
+    
+    advance_start_ms = int(advance_start * 1000)
+    advance_end_ms = int(advance_end * 1000)
+    
+    try:
+        import pysubs2
+        subs = pysubs2.load(str(selected_file))
+        
+        for line in subs:
+            new_start = max(0, line.start - advance_start_ms)
+            new_end = max(new_start, line.end - advance_end_ms)
+            line.start = new_start
+            line.end = new_end
+        
+        subs.save(str(selected_file))
+        print(f"\n✓ 已成功调整字幕时间: {selected_file.name}")
+        
+    except Exception as e:
+        print(f"\n✗ 调整失败: {e}")
+
+
+def get_subtitle_streams(video_path: str) -> List[Dict]:
+    """获取视频中的所有字幕流信息
+    
+    Args:
+        video_path: 视频文件路径
+        
+    Returns:
+        字幕流列表，每个元素包含 index, codec_name, language, title
+    """
+    streams = []
+    
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-select_streams", "s", video_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        
+        if result.returncode != 0:
+            return streams
+        
+        info = json.loads(result.stdout)
+        
+        for idx, stream in enumerate(info.get('streams', [])):
+            codec_name = stream.get('codec_name', 'unknown')
+            language = stream.get('tags', {}).get('language', 'und')
+            title = stream.get('tags', {}).get('title', '')
+            
+            streams.append({
+                'index': idx,
+                'codec_name': codec_name,
+                'language': language,
+                'title': title
+            })
+    
+    except Exception as e:
+        print(f"检测字幕流失败: {e}")
+    
+    return streams
+
+
+def codec_to_extension(codec_name: str) -> str:
+    """根据编解码器名称确定输出文件扩展名"""
+    codec_map = {
+        'subrip': '.srt',
+        'ass': '.ass',
+        'ssa': '.ssa',
+        'mov_text': '.srt',
+        'hdmv_pgs_subtitle': '.sup',
+        'dvd_subtitle': '.sub',
+        'dvb_subtitle': '.sub',
+        'webvtt': '.vtt',
+    }
+    return codec_map.get(codec_name, '.srt')
+
+
+def _find_videos_in_directory(directory: str) -> List[Path]:
+    """查找目录下（不含子目录）的所有视频文件"""
+    video_extensions = [
+        ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v",
+        ".mpg", ".mpeg", ".3gp", ".ts", ".mts", ".m2ts", ".ogv"
+    ]
+    directory_path = Path(directory)
+    video_files = []
+    for ext in video_extensions:
+        video_files.extend(directory_path.glob(f"*{ext}"))
+        video_files.extend(directory_path.glob(f"*{ext.upper()}"))
+    return sorted(set(video_files))
+
+
+def _select_subtitle_mode() -> str:
+    """选择处理模式：1=指定视频，2=批量处理当前目录所有视频"""
+    print("\n请选择处理模式:")
+    print("  1. 指定某个视频进行处理")
+    print("  2. 批量处理当前目录下的所有视频")
+    mode = input("请选择 (1/2，默认 1): ").strip()
+    return "2" if mode == "2" else "1"
+
+
+def _extract_subtitles_from_single_video(video_path: Path, interactive: bool) -> int:
+    """提取单个视频的内嵌字幕，返回成功提取的字幕文件数量
+
+    Args:
+        video_path: 视频文件路径
+        interactive: True 时为指定视频模式（可选择字幕流），False 时提取全部字幕流
+    """
+    subtitle_streams = get_subtitle_streams(str(video_path))
+    
+    if not subtitle_streams:
+        print("未检测到内嵌字幕流")
+        return 0
+    
+    print(f"\n检测到 {len(subtitle_streams)} 个字幕流:")
+    for i, stream in enumerate(subtitle_streams, 1):
+        lang_name = LANGUAGE_NAMES.get(stream['language'], stream['language'])
+        title_info = f" - {stream['title']}" if stream['title'] else ""
+        print(f"  {i}. 编号: {stream['index']}, 编码: {stream['codec_name']}, 语言: {lang_name}{title_info}")
+    
+    if interactive:
+        while True:
+            choice = input(f"\n请选择要提取的字幕流 (1-{len(subtitle_streams)})，或输入 'all' 提取全部: ").strip().lower()
+            if choice == 'all':
+                selected_indices = [s['index'] for s in subtitle_streams]
+                break
+            try:
+                idx = int(choice) - 1
+                if 0 <= idx < len(subtitle_streams):
+                    selected_indices = [subtitle_streams[idx]['index']]
+                    break
+                print(f"请输入 1-{len(subtitle_streams)} 之间的数字或 'all'")
+            except ValueError:
+                print(f"请输入 1-{len(subtitle_streams)} 之间的数字或 'all'")
+    else:
+        selected_indices = [s['index'] for s in subtitle_streams]
+    
+    video_stem = video_path.stem
+    video_dir = video_path.parent
+    
+    extracted_count = 0
+    
+    for stream_index in selected_indices:
+        stream = subtitle_streams[stream_index]
+        ext = codec_to_extension(stream['codec_name'])
+        
+        if len(subtitle_streams) > 1:
+            lang_suffix = f".{stream['language']}" if stream['language'] != 'und' else f".{stream_index}"
+            output_path = video_dir / f"{video_stem}{lang_suffix}{ext}"
+        else:
+            output_path = video_dir / f"{video_stem}{ext}"
+        
+        print(f"\n正在提取字幕流 {stream_index} 到: {output_path.name}")
+        
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(video_path), "-map", f"0:s:{stream_index}", "-c:s", "copy", str(output_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding='utf-8',
+                errors='ignore'
+            )
+            
+            if result.returncode == 0:
+                print(f"  ✓ 提取成功")
+                extracted_count += 1
+            else:
+                print(f"  ✗ 提取失败: {result.stderr[:200]}")
+        
+        except Exception as e:
+            print(f"  ✗ 提取失败: {e}")
+    
+    return extracted_count
+
+
+def extract_subtitle_from_video(directory: str, enable_pushplus: bool = False):
+    """从视频中分离内嵌字幕文件（指定单个视频 / 批量处理当前目录）
+    
+    Args:
+        directory: 目录路径（用于批量处理）
+        enable_pushplus: 是否启用推送通知（预留）
+    """
+    print("\n" + "=" * 60)
+    print("从视频中分离内嵌字幕")
+    print("=" * 60)
+    
+    mode = _select_subtitle_mode()
+    
+    if mode == "2":
+        video_files = _find_videos_in_directory(directory)
+        
+        if not video_files:
+            print(f"当前目录中未找到视频文件: {directory}")
+            return
+        
+        print(f"\n找到 {len(video_files)} 个视频文件，开始批量提取...")
+        
+        total_extracted = 0
+        for i, video_path in enumerate(video_files, 1):
+            print(f"\n[{i}/{len(video_files)}] 正在处理: {video_path.name}")
+            total_extracted += _extract_subtitles_from_single_video(video_path, interactive=False)
+        
+        print(f"\n批量处理完成，共提取 {total_extracted} 个字幕文件")
+        return
+    
+    video_path = input("请输入视频文件路径: ").strip()
+    
+    if not video_path:
+        print("未输入视频路径")
+        return
+    
+    video_path = Path(video_path)
+    
+    if not video_path.exists():
+        print(f"文件不存在: {video_path}")
+        return
+    
+    print(f"\n正在分析视频: {video_path.name}")
+    extracted_count = _extract_subtitles_from_single_video(video_path, interactive=True)
+    print(f"\n共提取 {extracted_count} 个字幕文件")
+
+
+def _remove_subtitles_from_single_video(video_path: Path, interactive: bool) -> bool:
+    """删除单个视频的内嵌字幕流，返回是否成功
+
+    Args:
+        video_path: 视频文件路径
+        interactive: True 时逐个确认，False 时直接删除（批量模式）
+    """
+    print(f"\n正在分析视频: {video_path.name}")
+    
+    subtitle_streams = get_subtitle_streams(str(video_path))
+    
+    if not subtitle_streams:
+        print("未检测到内嵌字幕流")
+        return False
+    
+    print(f"\n检测到 {len(subtitle_streams)} 个字幕流:")
+    for i, stream in enumerate(subtitle_streams, 1):
+        lang_name = LANGUAGE_NAMES.get(stream['language'], stream['language'])
+        title_info = f" - {stream['title']}" if stream['title'] else ""
+        print(f"  {i}. 编号: {stream['index']}, 编码: {stream['codec_name']}, 语言: {lang_name}{title_info}")
+    
+    if interactive:
+        confirm = input("\n确定要删除以上所有字幕流吗？(Y/N，默认N): ").strip().lower()
+        if confirm not in ('y', 'yes'):
+            print("已取消操作")
+            return False
+    
+    temp_path = video_path.parent / f"{video_path.stem}_temp{video_path.suffix}"
+    
+    print(f"\n正在处理...")
+    
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-i", str(video_path), "-map", "0", "-map", "-0:s", "-c", "copy", str(temp_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding='utf-8',
+            errors='ignore'
+        )
+        
+        if result.returncode == 0:
+            video_path.unlink()
+            temp_path.rename(video_path)
+            print(f"  ✓ 删除成功")
+            
+            remaining_streams = get_subtitle_streams(str(video_path))
+            if remaining_streams:
+                print(f"  ⚠️ 仍检测到 {len(remaining_streams)} 个字幕流")
+            else:
+                print(f"  ✓ 已确认所有字幕流已移除")
+            return True
+        else:
+            if temp_path.exists():
+                temp_path.unlink()
+            print(f"  ✗ 删除失败: {result.stderr[:200]}")
+            return False
+    
+    except Exception as e:
+        if temp_path.exists():
+            temp_path.unlink()
+        print(f"  ✗ 删除失败: {e}")
+        return False
+
+
+def remove_subtitle_from_video(directory: str, enable_pushplus: bool = False):
+    """删除视频中的内嵌字幕流（指定单个视频 / 批量处理当前目录）
+    
+    Args:
+        directory: 目录路径（用于批量处理）
+        enable_pushplus: 是否启用推送通知（预留）
+    """
+    print("\n" + "=" * 60)
+    print("删除视频内嵌字幕")
+    print("=" * 60)
+    
+    mode = _select_subtitle_mode()
+    
+    if not check_ffmpeg():
+        print("错误：FFmpeg 未安装，请先安装 FFmpeg")
+        return
+    
+    if mode == "2":
+        video_files = _find_videos_in_directory(directory)
+        
+        if not video_files:
+            print(f"当前目录中未找到视频文件: {directory}")
+            return
+        
+        print(f"\n找到 {len(video_files)} 个视频文件")
+        confirm = input("批量处理将删除这些视频中的全部字幕流，确定继续吗？(y/N，默认N): ").strip().lower()
+        if confirm not in ('y', 'yes'):
+            print("已取消操作")
+            return
+        
+        success_count = 0
+        for i, video_path in enumerate(video_files, 1):
+            print(f"\n[{i}/{len(video_files)}] 正在处理: {video_path.name}")
+            if _remove_subtitles_from_single_video(video_path, interactive=False):
+                success_count += 1
+        
+        print(f"\n批量处理完成，成功处理 {success_count}/{len(video_files)} 个视频")
+        return
+    
+    video_path = input("请输入视频文件路径: ").strip()
+    
+    if not video_path:
+        print("未输入视频路径")
+        return
+    
+    video_path = Path(video_path)
+    
+    if not video_path.exists():
+        print(f"文件不存在: {video_path}")
+        return
+    
+    _remove_subtitles_from_single_video(video_path, interactive=True)
+    
+    print("\n操作完成")
+
+
+if __name__ == "__main__":
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="使用本地AI从视频生成字幕文件")
+    parser.add_argument("directory", help="要处理的目录路径")
+    parser.add_argument("-l", "--language", help="语言代码（默认：自动检测）")
+    parser.add_argument("-m", "--model", default="medium", choices=["tiny", "base", "small", "medium", "large-v3"])
+    parser.add_argument("-d", "--device", default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("-f", "--format", default="srt", choices=["srt", "vtt", "ass", "sub", "txt", "json"])
+    
+    args = parser.parse_args()
+    
+    main(
+        directory=args.directory,
+        language=args.language,
+        model_size=args.model,
+        device=args.device,
+        output_format=args.format
+    )

@@ -17,8 +17,13 @@ AI 字幕工作台 · 使用说明（解压即用版）
   2. 双击 SubtitleStudio.exe。
   3. 把视频文件或视频文件夹直接拖进窗口（也可以点“选择文件夹 / 选择视频”）。
   4. 选择“默认语言”：
-       默认语言 = 自动判断每段视频的语言（推荐）
-       日语 / 英语 / 中文 = 强制按该语言识别
+       下拉框会按当前选中的模型，只列出该模型支持的语言（不支持的不会显示）
+       最上方“默认语言” = 自动判断每段视频的语言（推荐）
+       例如：PP-OCRv6_medium 支持 50 种、faster-whisper-large-v3 支持 100 种、
+             parakeet-tdt-0.6b-v3 支持 25 种欧洲语言
+       模型支持哪些语言由 config.ini 的 [model_languages] 配置，可自行增删；
+       改完保存后点【刷新模型】即可重新加载，无需重启
+       提示：画面识别的自动判定主要针对中文/英文/日文，其它语言建议直接选择对应语言
   5. 选择“格式”（字幕输出格式，默认 srt）：
        srt / ass / ssa / vtt / sub / idx 六种可选，会记住上次的选择
        · sub = MicroDVD 文本字幕（按视频帧率换算帧号）
@@ -26,7 +31,11 @@ AI 字幕工作台 · 使用说明（解压即用版）
   6. 选择“模型”（模型文件夹下拉框）：
        画面识别列出 models\ocr\ 下的模型文件夹（每个文件夹含 det\ 与 rec\ 子目录）
        语音识别列出 models\asr\ 下的模型文件夹，默认 faster-whisper-large-v3，也可选 parakeet-tdt-0.6b-v3
-       会记住上次选择的模型；想加新模型，把模型文件夹放进对应目录后重启程序即可
+       会记住上次选择的模型
+       扩展模型：把下载好的模型文件夹放进 models\ocr 或 models\asr，再点下拉框右边的
+       【刷新模型】即可出现在下拉框中（无需重启）；具体格式、下载命令与支持类型见
+       【模型手册】按钮打开的《模型使用手册.txt》
+       提示：PP-OCRv6_medium 已是 PP-OCRv6 系列的最高质量档（三档 tiny < small < medium）
        注意：Parakeet 仅支持英文等欧洲语言，不支持中文/日语（中文/日语视频请选 faster-whisper-large-v3）
   7. 点击“开始处理”。按钮会变成“暂停处理”，可随时暂停/继续，或点“终止处理”结束任务。
   8. 处理完成后，字幕与视频放在同一目录：<视频名>.<所选格式>。
@@ -78,9 +87,13 @@ AI 字幕工作台 · 使用说明（解压即用版）
   · 状态栏提示“已自动改用 CPU”：说明当前显卡/驱动不被内置 CUDA 支持，请更新显卡驱动；仍不动再换用较新的 N 卡。
   · 需要换语言：切换“默认语言”后重新点“开始处理”，已完成的视频不会重复处理。
   · 提示“Parakeet 模型不支持中文/日语”：Parakeet 只支持英文等欧洲语言，请把“模型”切回 faster-whisper-large-v3 或把语言设为“默认语言”。
+  · 想加新模型 / 不知道模型文件夹怎么放：点界面【模型手册】或打开 模型使用手册.txt；放好后点【刷新模型】。
 
 九、目录结构（勿改动，三个 runtime 文件夹缺一不可）
-  SubtitleStudio.exe        主程序
+  本说明同时适用于打包后的 SubtitleStudio 文件夹和源码目录 zimu：两者目录结构完全一致，
+  runtime_*、bin、models、tools 全部在文件夹内，整个文件夹复制到另一台电脑即可运行/开发。
+
+  SubtitleStudio.exe        主程序（源码目录中为 subtitle_studio.py）
   worker_ocr.py             画面识别工作进程
   worker_asr.py             语音识别工作进程
   tools\                    识别引擎代码
@@ -89,8 +102,10 @@ AI 字幕工作台 · 使用说明（解压即用版）
   runtime_asr\              内置 Python + faster-whisper / transformers 运行时（复用 runtime_ocr 的 CUDA 库）
   models\ocr\<模型名>\      画面识别模型（每个文件夹内含 det\ 与 rec\）
   models\asr\<模型名>\      语音识别模型（faster-whisper-large-v3、parakeet-tdt-0.6b-v3）
-  bin\ffmpeg.exe            视频/音频处理工具
+  bin\ffmpeg.exe            视频/音频处理工具（同目录含 ffprobe.exe）
   config.ini                识别参数
+  使用说明.txt              本文件
+  模型使用手册.txt          模型下载/扩展/支持类型说明（界面【模型手册】打开）
   app_config.json           界面配置（首次运行后生成）
 
 十、显卡自动适配

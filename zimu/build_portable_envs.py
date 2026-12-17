@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """创建便携识别运行时（随程序分发，目标机器无需安装 Python / CUDA 环境）。
 
-在 dist\\SubtitleStudio 下生成：
+在 zimu 文件夹下生成（源码运行与 build_exe.py 打包共用同一份运行时）：
     runtime_ocr\\python.exe     —— Python 3.11 + paddlepaddle-gpu 3.3.0（CUDA 12.6）
     runtime_ocr129\\python.exe  —— Python 3.11 + paddlepaddle-gpu 3.3.0（CUDA 12.9，适配 sm_100/120 新卡）
     runtime_asr\\python.exe     —— Python 3.13 + faster-whisper 1.2.1 + transformers 5.27.1 / torch 2.15.0（Parakeet）
@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OUT = HERE / "dist" / "SubtitleStudio"
+OUT = HERE
 PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 PADDLE_INDEX = "https://www.paddlepaddle.org.cn/packages/stable/cu126/"
 PADDLE_INDEX_NEW = "https://www.paddlepaddle.org.cn/packages/stable/cu129/"

@@ -4,16 +4,15 @@
 用法： python build_exe.py
 产物： dist\\SubtitleStudio\\ 整个文件夹拷给用户即可（建议压缩成 zip）。
 
-目录结构：
-    SubtitleStudio.exe          界面
-    worker_ocr.py / worker_asr.py
+所有构建依赖都直接取自 zimu 文件夹自身（迁移整个 zimu 即可在别的电脑开发/构建）：
+    subtitle_studio.py / worker_ocr.py / worker_asr.py
     tools\\                     识别引擎
     runtime_ocr\\python.exe    内置 OCR 运行时（paddle，CUDA 12.6，适配绝大多数 N 卡）
     runtime_ocr129\\python.exe 内置 OCR 运行时（CUDA 12.9，适配 sm_100/120 新卡）
     runtime_asr\\python.exe    内置 ASR 运行时（faster-whisper + transformers/torch）
     models\\ocr\\<模型>\\       画面模型（每个文件夹含 det/rec）
     models\\asr\\<模型>\\       语音模型（Whisper 含 model.bin；Parakeet 含 model.safetensors）
-    bin\\ffmpeg.exe             ffmpeg
+    bin\\ffmpeg.exe / ffprobe.exe
     config.ini
 """
 import json
@@ -23,11 +22,11 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROJECT = HERE.parent
 DIST = HERE / "dist"
 STAGE = DIST / "_app"
 OUT = DIST / "SubtitleStudio"
-FFMPEG_BIN = Path(r"C:\Tools\Video_Tools\ffmpeg_Tools\ffmpeg-2026-06-26-git-d66e84695b-full_build\bin")
+FFMPEG_BIN = HERE / "bin"
+FALLBACK_FFMPEG_BIN = Path(r"C:\Tools\Video_Tools\ffmpeg_Tools\ffmpeg-2026-06-26-git-d66e84695b-full_build\bin")
 WHISPER_CACHE = Path.home() / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-large-v3"
 
 
@@ -60,14 +59,15 @@ def main() -> None:
     copy_tree(staged / "_internal", OUT / "_internal")
     for name in ("worker_ocr.py", "worker_asr.py"):
         shutil.copy2(HERE / name, OUT / name)
-    readme = HERE / "使用说明.txt"
-    if readme.is_file():
-        shutil.copy2(readme, OUT / "使用说明.txt")
+    for doc_name in ("使用说明.txt", "模型使用手册.txt"):
+        doc = HERE / doc_name
+        if doc.is_file():
+            shutil.copy2(doc, OUT / doc_name)
     tools_out = OUT / "tools"
     tools_out.mkdir(exist_ok=True)
     for name in ("__init__.py", "hardsub_ocr.py", "subtitle_tools.py", "subtitle_filter.py"):
-        shutil.copy2(PROJECT / "tools" / name, tools_out / name)
-    shutil.copy2(PROJECT / "config.ini", OUT / "config.ini")
+        shutil.copy2(HERE / "tools" / name, tools_out / name)
+    shutil.copy2(HERE / "config.ini", OUT / "config.ini")
 
     # Anaconda 的 tcl/tk 与 libffi DLL 不在标准搜索路径，PyInstaller 会漏打包，需要手动补齐
     internal = OUT / "_internal"
@@ -90,8 +90,9 @@ def main() -> None:
     print("[3/5] 复制 ffmpeg / ffprobe …")
     bin_out = OUT / "bin"
     bin_out.mkdir(exist_ok=True)
+    ffmpeg_source = FFMPEG_BIN if (FFMPEG_BIN / "ffmpeg.exe").is_file() else FALLBACK_FFMPEG_BIN
     for name in ("ffmpeg.exe", "ffprobe.exe"):
-        source = FFMPEG_BIN / name
+        source = ffmpeg_source / name
         if source.is_file():
             shutil.copy2(source, bin_out / name)
         else:
@@ -105,14 +106,21 @@ def main() -> None:
             shutil.rmtree(old)
             print(f"  已清理旧模型目录：{old.relative_to(OUT)}")
     for kind in ("ocr", "asr"):
-        source_root = PROJECT / "models" / kind
+        source_root = HERE / "models" / kind
         target_root = OUT / "models" / kind
         if not source_root.is_dir():
-            print(f"  [警告] 未找到 {source_root}，请按 README 下载模型后再打包")
+            print(f"  [警告] 未找到 {source_root}，请按《模型使用手册》下载模型后再打包")
             continue
         target_root.mkdir(parents=True, exist_ok=True)
         for model in sorted(source_root.iterdir()):
             if not model.is_dir():
+                continue
+            # 只复制真正的模型文件夹，跳过 PaddleOCR 在 models/ocr 根目录生成的缓存目录
+            if kind == "ocr":
+                if not ((model / "det").is_dir() and (model / "rec").is_dir()):
+                    continue
+            elif not any((model / marker).is_file()
+                         for marker in ("model.bin", "model.safetensors", "config.json")):
                 continue
             destination = target_root / model.name
             if destination.is_dir() and any(destination.iterdir()):
@@ -131,9 +139,19 @@ def main() -> None:
         if not (whisper_dst / "model.bin").is_file():
             print("  [警告] 未找到 Whisper 模型，语音识别将需要联网下载")
 
-    print("[5/5] 检查便携运行时 …")
-    missing = [name for name in ("runtime_ocr", "runtime_ocr129", "runtime_asr")
-               if not (OUT / name / "python.exe").is_file()]
+    print("[5/5] 同步便携运行时（从 zimu 根目录复制到 dist\\SubtitleStudio）…")
+    missing = []
+    for name in ("runtime_ocr", "runtime_ocr129", "runtime_asr"):
+        source = HERE / name
+        destination = OUT / name
+        if (destination / "python.exe").is_file():
+            print(f"  已有运行时，跳过：{name}")
+            continue
+        if (source / "python.exe").is_file():
+            print(f"  复制运行时：{name}")
+            copy_tree(source, destination)
+        else:
+            missing.append(name)
     if missing:
         print(f"  [警告] 缺少 {missing}，请先运行 python build_portable_envs.py")
     else:

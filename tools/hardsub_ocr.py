@@ -9,6 +9,8 @@ import importlib.metadata
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -39,6 +41,115 @@ _FILENAME_LANGUAGE_SUFFIXES = {
     "jpn": "ja", "ja": "ja",
 }
 PROBE_FRAME_COUNT = 24
+
+
+def _is_ascii_path(value: str | Path) -> bool:
+    try:
+        str(value).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write_test_{os.getpid()}"
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+_ASCII_WORK_ROOT: Optional[Path] = None
+
+
+def _ascii_work_root() -> Optional[Path]:
+    """返回一个可写的纯 ASCII 工作目录，用于给中文路径做目录联接/缓存。"""
+    global _ASCII_WORK_ROOT
+    if _ASCII_WORK_ROOT is not None:
+        return _ASCII_WORK_ROOT
+    candidates: list[Path] = []
+    drive = os.environ.get("SystemDrive", "C:")
+    if _is_ascii_path(drive):
+        candidates.append(Path(f"{drive}\\ProgramData\\ZimuSubtitleStudio"))
+    for key in ("ALLUSERSPROFILE", "PUBLIC", "LOCALAPPDATA", "TEMP"):
+        value = os.environ.get(key, "")
+        if value and _is_ascii_path(value):
+            candidates.append(Path(value) / "ZimuSubtitleStudio")
+    for candidate in candidates:
+        if _is_writable_dir(candidate):
+            _ASCII_WORK_ROOT = candidate
+            return candidate
+    return None
+
+
+def _ascii_cache_dir(models_root: str) -> Path:
+    """PaddleX 缓存目录也必须是 ASCII 路径（中文目录会导致 C++ 读取空配置）。"""
+    if models_root and _is_ascii_path(models_root):
+        return Path(models_root)
+    root = _ascii_work_root()
+    if root is None:
+        return Path(models_root)
+    cache = root / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def _ascii_model_dir(real_dir: str, category: str = "ocr") -> str:
+    """把含中文的模型目录通过纯 ASCII 目录联接暴露给 Paddle C++ 推理引擎。
+
+    Paddle Inference 在 Windows 上用窄字符路径读 inference.json，遇到中文路径会读到空内容，
+    典型报错为 [json.exception.parse_error.101] ... attempting to parse an empty input。
+    这里不改动用户目录：在纯 ASCII 目录创建 junction（失败时退化为复制）来规避。
+    """
+    if not real_dir or _is_ascii_path(real_dir):
+        return real_dir
+    target = Path(real_dir).resolve()
+    root = _ascii_work_root()
+    if root is None:
+        raise RuntimeError(
+            "程序或模型路径包含中文，且系统没有可用的纯英文临时目录；请把程序移动到纯英文路径后重试")
+    digest = hashlib.sha1(str(target).casefold().encode("utf-8")).hexdigest()[:12]
+    link = root / "links" / category / digest
+    if link.is_dir() and any(link.glob("inference.*")):
+        return str(link)
+    # 清理可能残留的旧链接/旧复制目录
+    try:
+        if link.exists() or os.path.lexists(link):
+            try:
+                os.rmdir(link)  # junction / 空目录：只删链接本身，不动目标
+            except OSError:
+                if link.is_dir() and not os.path.islink(str(link)):
+                    shutil.rmtree(link, ignore_errors=True)
+    except OSError:
+        pass
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode == 0 and link.is_dir() and any(link.glob("inference.*")):
+            return str(link)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # 兜底：目录链接不可用时复制到 ASCII 缓存目录
+    try:
+        link.mkdir(parents=True, exist_ok=True)
+        for child in target.iterdir():
+            destination = link / child.name
+            if child.is_dir():
+                shutil.copytree(child, destination, dirs_exist_ok=True)
+            else:
+                shutil.copy2(child, destination)
+        if any(link.glob("inference.*")):
+            return str(link)
+    except OSError as exc:
+        raise RuntimeError(f"无法为中文路径模型创建 ASCII 缓存（{link}）：{exc}") from exc
+    raise RuntimeError(f"无法在 ASCII 路径创建模型缓存：{link}")
 
 
 @dataclass
@@ -164,9 +275,12 @@ def load_ocr_config() -> OCRConfig:
 def parse_language(value: str) -> str:
     normalized = value.strip().lower().replace("-", "_").replace("+", "_")
     normalized = re.sub(r"\s+", "", normalized)
-    if normalized not in LANGUAGE_ALIASES:
-        raise ValueError("识别语言仅支持：默认语言、中文、英文、日文")
-    return LANGUAGE_ALIASES[normalized]
+    if normalized in LANGUAGE_ALIASES:
+        return LANGUAGE_ALIASES[normalized]
+    # 支持界面/config.ini 扩展的其它语言代码（如 fr / de / rs_latin）
+    if re.fullmatch(r"[a-z]{2,3}(?:_[a-z0-9]{2,8})?", normalized):
+        return normalized
+    raise ValueError("识别语言格式无效：请使用语言代码（如 zh / en / ja / fr）或默认语言")
 
 
 def _normalize_text(text: str) -> str:
@@ -255,7 +369,8 @@ def _is_target_language(text: str, language: str) -> bool:
         return han and not kana
     if language == "ja":
         return kana or (han and not latin)
-    return False
+    # 其它按 config.ini 扩展的语言代码：不做字符构成过滤，交由 OCR 模型与筛选规则处理
+    return bool(text.strip())
 
 
 def _classify_text_language(text: str) -> Optional[str]:
@@ -709,7 +824,11 @@ class HardSubtitleOCR:
         self.config = config
         self.language = language
         os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com/")
-        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", config.models_root)
+        cache_home = _ascii_cache_dir(config.models_root)
+        cache_home.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(cache_home))
+        if not _is_ascii_path(os.environ.get("PADDLE_PDX_CACHE_HOME", "")):
+            os.environ["PADDLE_PDX_CACHE_HOME"] = str(cache_home)
         Path(config.models_root).mkdir(parents=True, exist_ok=True)
         try:
             # 先加载 torch（若已安装）：torch 与 Paddle 带同名 CUDA/cuDNN DLL，
@@ -776,8 +895,10 @@ class HardSubtitleOCR:
         det_dir = self._existing_model_dir(config.detection_model_dir, config.detection_model_name, "det")
         rec_dir = self._existing_model_dir(config.recognition_model_dir, config.recognition_model_name, "rec")
         if det_dir:
+            det_dir = _ascii_model_dir(det_dir, "ocr")
             kwargs["text_detection_model_dir"] = det_dir
         if rec_dir:
+            rec_dir = _ascii_model_dir(rec_dir, "ocr")
             kwargs["text_recognition_model_dir"] = rec_dir
         if det_dir and rec_dir:
             os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
@@ -1358,7 +1479,7 @@ def recognize_screen_subtitles(target_dir: str, language: str, output_format: st
         raise RuntimeError("未找到 FFmpeg，请先安装并加入 PATH")
     config = load_ocr_config()
     filter_config = load_filter_config()
-    print(f"硬字幕识别：{len(videos)} 个视频，语言={LANGUAGE_NAMES[requested]}，设备={config.device}，格式={output_format}")
+    print(f"硬字幕识别：{len(videos)} 个视频，语言={LANGUAGE_NAMES.get(requested, requested)}，设备={config.device}，格式={output_format}")
     engine = HardSubtitleOCR(config, "any" if requested == "auto" else requested)
     temp_dir = _subtitle_temp_dir()
     stats = {"success": 0, "failed": 0, "skipped": 0, "empty": 0}
@@ -1372,9 +1493,9 @@ def recognize_screen_subtitles(target_dir: str, language: str, output_format: st
                 detected = engine.probe_language(video_path)
                 if detected is None:
                     detected = _language_from_filename(video_path.stem) or "zh"
-                    print(f"  未探测到字幕文本，改用兜底语言：{LANGUAGE_NAMES[detected]}")
+                    print(f"  未探测到字幕文本，改用兜底语言：{LANGUAGE_NAMES.get(detected, detected)}")
                 else:
-                    print(f"  默认语言判定：{LANGUAGE_NAMES[detected]}")
+                    print(f"  默认语言判定：{LANGUAGE_NAMES.get(detected, detected)}")
                 video_language = detected
                 engine.language = video_language
             json_path = temp_dir / f"{video_path.stem}.{video_language}.{tag}.ocr.json"

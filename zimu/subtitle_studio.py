@@ -5,11 +5,14 @@
 - 语音识别：faster-whisper（建议独立 Python 环境，避免与 Paddle 的 CUDA 库冲突）。
 - 两个识别任务共用一块 GPU，同一时间只允许一个任务运行。
 """
+import configparser
 import ctypes
+import fnmatch
 import functools
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +32,13 @@ VIDEO_EXTENSIONS = {
 SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".smi"}
 # 输出字幕格式（界面下拉框，默认 srt）
 SUBTITLE_FORMATS = ("srt", "ass", "ssa", "vtt", "sub", "idx")
-LANGUAGE_CHOICES = {"默认语言": "auto", "日语": "ja", "英语": "en", "中文": "zh"}
+# 兼容旧版 app_config.json 里保存的中文语言名
+LEGACY_LANGUAGE_LABELS = {
+    "默认语言": "auto", "自动": "auto", "自动检测": "auto",
+    "中文": "zh", "中": "zh", "chinese": "zh",
+    "英文": "en", "英语": "en", "english": "en",
+    "日文": "ja", "日语": "ja", "japanese": "ja",
+}
 STATUS_TEXT = {
     "pending": "⚪ 待处理",
     "processing": "🔁 处理中",
@@ -49,6 +58,7 @@ def app_dir() -> Path:
 
 APP_DIR = app_dir()
 CONFIG_PATH = APP_DIR / "app_config.json"
+CONFIG_INI_PATH = APP_DIR / "config.ini"
 
 
 def discover_models(kind: str) -> list[tuple[str, Path]]:
@@ -84,6 +94,101 @@ def discover_models(kind: str) -> list[tuple[str, Path]]:
                     if (child / "model.bin").is_file():
                         add(child.name, child)
     return found
+
+
+def normalize_language_setting(value: str) -> str:
+    """把 app_config.json 里旧版语言名或新语言代码统一成小写代码。"""
+    text = str(value or "").strip()
+    if not text:
+        return "auto"
+    lowered = text.casefold()
+    if lowered in LEGACY_LANGUAGE_LABELS:
+        return LEGACY_LANGUAGE_LABELS[lowered]
+    match = re.search(r"\(([a-z0-9_]+)\)\s*$", lowered)
+    if match:
+        return match.group(1)
+    return lowered
+
+
+def load_language_config() -> tuple[dict[str, str], list[tuple[str, list[str]]]]:
+    """读取 config.ini 的 [language_names] 与 [model_languages]。
+
+    [model_languages] 键为模型文件夹名（支持 * ? 通配，不区分大小写），值为语言代码列表。
+    """
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        if CONFIG_INI_PATH.is_file():
+            parser.read(CONFIG_INI_PATH, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeError):
+        return {}, []
+    names: dict[str, str] = {}
+    if parser.has_section("language_names"):
+        for key, value in parser.items("language_names"):
+            code = key.strip().casefold()
+            name = value.strip()
+            if code and name:
+                names[code] = name
+    rules: list[tuple[str, list[str]]] = []
+    if parser.has_section("model_languages"):
+        for key, value in parser.items("model_languages"):
+            pattern = key.strip().casefold()
+            codes: list[str] = []
+            for code in re.split(r"[,，;；\s]+", value):
+                code = code.strip().casefold()
+                if code and code not in codes:
+                    codes.append(code)
+            if "auto" not in codes:
+                codes.insert(0, "auto")
+            if pattern:
+                rules.append((pattern, codes))
+    return names, rules
+
+
+def resolve_language_codes(kind: str, model_name: str, rules: list[tuple[str, list[str]]]) -> list[str]:
+    """按模型名匹配 config.ini [model_languages]；先精确匹配，再通配，最后 * 兜底。"""
+    name = (model_name or "").strip().casefold()
+    if not name:
+        return ["auto"]
+    for pattern, codes in rules:
+        if pattern == name:
+            return codes
+    for pattern, codes in rules:
+        if pattern != "*" and fnmatch.fnmatchcase(name, pattern):
+            return codes
+    for pattern, codes in rules:
+        if pattern == "*":
+            return codes
+    # config.ini 未配置任何规则时的保守兜底
+    if kind == "ocr":
+        return ["auto", "zh", "en", "ja"]
+    if "parakeet" in name:
+        return ["auto", "en"]
+    if kind == "asr":
+        return ["auto", "zh", "en", "ja"]
+    return ["auto"]
+
+
+def build_language_options(codes: list[str], names: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """把语言代码列表转成下拉框显示文本 -> 代码映射（默认语言固定在最前）。"""
+    labels: list[str] = []
+    mapping: dict[str, str] = {}
+    ordered = ["auto"] + [code for code in codes if code.casefold() != "auto"]
+    for code in ordered:
+        code = code.strip().casefold()
+        if not code or code in mapping.values():
+            continue
+        if code == "auto":
+            label = "默认语言"
+        elif code in names:
+            label = names[code]
+        else:
+            label = code
+        if label in mapping:
+            label = f"{label} ({code})"
+        labels.append(label)
+        mapping[label] = code
+    return labels, mapping
 
 
 def hide_console_flag() -> int:
@@ -492,7 +597,6 @@ class RecognizeTab(ttk.Frame):
         self.bundled_ffmpeg = (APP_DIR / "bin" / "ffmpeg.exe").is_file()
         if self.bundled_ffmpeg:
             self.ffmpeg_var.set(str(APP_DIR / "bin" / "ffmpeg.exe"))
-        self.language_var = tk.StringVar(value=app.settings.get(f"{kind}_language", "默认语言"))
         saved_format = str(app.settings.get(f"{kind}_format", "srt") or "srt").lower()
         self.format_var = tk.StringVar(value=saved_format if saved_format in SUBTITLE_FORMATS else "srt")
         # 模型下拉框：扫描 models/ocr 或 models/asr 下的模型文件夹
@@ -501,6 +605,13 @@ class RecognizeTab(ttk.Frame):
         saved_model = str(app.settings.get(f"{kind}_model", "") or "")
         self.model_var = tk.StringVar(value=saved_model if saved_model in model_names
                                       else (model_names[0] if model_names else ""))
+        # 默认语言：按当前模型从 config.ini 的 [model_languages] 读取支持的语言
+        self._language_names, self._model_language_rules = load_language_config()
+        self._language_labels: dict[str, str] = {}
+        self._language_values: list[str] = []
+        self.language_var = tk.StringVar(value="默认语言")
+        self._apply_language_options(
+            normalize_language_setting(app.settings.get(f"{kind}_language", "auto")))
         # 后台线程不能直接读 Tk 变量，开始处理时在主线程快照到这些普通字段
         self.run_language = "auto"
         self.run_format = "srt"
@@ -543,49 +654,62 @@ class RecognizeTab(ttk.Frame):
 
         row = 2 if not self.bundled_ffmpeg else 1
         pad = 10 if self.bundled_ffmpeg else 4
-        # 窗口收窄后控件分两行：第一行列表操作，第二行语言与开始/终止
+        # 左侧依次为列表选择、默认语言、字幕格式、模型；右侧为开始/终止与清空列表
         self.btn_folder = ttk.Button(self, text="选择文件夹", command=self.choose_folder)
         self.btn_folder.grid(row=row, column=0, sticky="w", pady=(pad, 4))
         self.btn_videos = ttk.Button(self, text="选择视频", command=self.choose_videos)
         self.btn_videos.grid(row=row, column=1, sticky="w", padx=(6, 0), pady=(pad, 4))
-        self.btn_clear = ttk.Button(self, text="清空列表", command=self.clear_tasks)
-        self.btn_clear.grid(row=row, column=2, sticky="w", padx=(6, 0), pady=(pad, 4))
-
-        ttk.Label(self, text="格式：").grid(row=row, column=3, sticky="e", padx=(10, 2))
-        self.format_combo = ttk.Combobox(self, textvariable=self.format_var, state="readonly",
-                                         width=5, values=list(SUBTITLE_FORMATS))
-        self.format_combo.grid(row=row, column=4, sticky="w")
-        self.format_combo.bind("<<ComboboxSelected>>", lambda _event: self.app.settings.set(f"{self.kind}_format", self.format_var.get()))
+        self.btn_clear = ttk.Button(self, text="清空列表", command=self.clear_tasks, width=10)
+        self.btn_clear.grid(row=row, column=5, sticky="w", padx=(6, 0), pady=(pad, 4))
 
         lang_row = row + 1
-        ttk.Label(self, text="默认语言：").grid(row=lang_row, column=0, sticky="e", padx=(0, 4))
-        self.lang_combo = ttk.Combobox(self, textvariable=self.language_var, state="readonly", width=8,
-                                       values=list(LANGUAGE_CHOICES))
-        self.lang_combo.grid(row=lang_row, column=1, sticky="w")
-        self.lang_combo.bind("<<ComboboxSelected>>", lambda _event: self.app.settings.set(f"{self.kind}_language", self.language_var.get()))
+        ttk.Label(self, text="默认语言：").grid(row=lang_row, column=0, sticky="e", padx=(0, 4), pady=(0, 4))
+        self.lang_combo = ttk.Combobox(self, textvariable=self.language_var, state="readonly", width=16,
+                                       values=self._language_values)
+        self.lang_combo.grid(row=lang_row, column=1, sticky="w", pady=(0, 4))
+        self.lang_combo.bind("<<ComboboxSelected>>", self._on_language_selected)
+
+        ttk.Label(self, text="默认字幕格式：").grid(row=lang_row, column=2, sticky="e", padx=(10, 2), pady=(0, 4))
+        self.format_combo = ttk.Combobox(self, textvariable=self.format_var, state="readonly",
+                                         width=5, values=list(SUBTITLE_FORMATS))
+        self.format_combo.grid(row=lang_row, column=3, sticky="w", pady=(0, 4))
+        self.format_combo.bind("<<ComboboxSelected>>", lambda _event: self.app.settings.set(f"{self.kind}_format", self.format_var.get()))
 
         self.start_button = ttk.Button(self, textvariable=self.start_var, command=self.toggle_processing, width=10)
-        self.start_button.grid(row=lang_row, column=2, sticky="w", padx=(6, 0), pady=4)
+        self.start_button.grid(row=lang_row, column=4, sticky="w", padx=(10, 0), pady=(0, 4))
         self.stop_button = ttk.Button(self, text="终止处理", command=self.terminate_processing, width=10)
-        self.stop_button.grid(row=lang_row, column=3, sticky="w", padx=(6, 0), pady=4)
+        self.stop_button.grid(row=lang_row, column=5, sticky="w", padx=(6, 0), pady=(0, 4))
         self.stop_button.state(["disabled"])
 
         # 模型下拉框：列出 models/ocr 或 models/asr 下可用模型文件夹
         model_row = lang_row + 1
-        ttk.Label(self, text="模型：").grid(row=model_row, column=0, sticky="e", padx=(0, 4), pady=(2, 4))
+        ttk.Label(self, text="模型：").grid(row=model_row, column=0, sticky="e", padx=(0, 4), pady=(2, 2))
         model_names = [name for name, _path in self.models]
         self.model_combo = ttk.Combobox(self, textvariable=self.model_var, state="readonly",
-                                        width=26, values=model_names)
-        self.model_combo.grid(row=model_row, column=1, columnspan=3, sticky="w", pady=(2, 4))
-        if model_names:
-            self.model_combo.bind("<<ComboboxSelected>>", lambda _event: self.app.settings.set(
-                f"{self.kind}_model", self.model_var.get()))
-        else:
+                                        width=24, values=model_names)
+        self.model_combo.grid(row=model_row, column=1, columnspan=2, sticky="w", pady=(2, 2))
+        self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
+        if not model_names:
             self.model_combo.state(["disabled"])
             self.model_var.set("未找到模型文件夹")
+        model_btn_row = model_row + 1
+        model_buttons = ttk.Frame(self)
+        model_buttons.grid(row=model_btn_row, column=1, columnspan=3, sticky="w", pady=(2, 4))
+        self.refresh_models_btn = ttk.Button(model_buttons, text="刷新模型", width=8, command=self.reload_models)
+        self.refresh_models_btn.pack(side="left")
+        self.model_manual_btn = ttk.Button(model_buttons, text="模型手册", width=8, command=self.open_model_manual)
+        self.model_manual_btn.pack(side="left", padx=(6, 0))
+
+        model_hint_row = model_btn_row + 1
+        if self.kind == "ocr":
+            hint = r"新增画面模型：把模型文件夹（内含 det\ 与 rec\）放入 models\ocr，再点“刷新模型”；详见“模型手册”。"
+        else:
+            hint = r"新增语音模型：把模型文件夹（Whisper 含 model.bin / Parakeet 含 config.json+model.safetensors）放入 models\asr，再点“刷新模型”；详见“模型手册”。"
+        ttk.Label(self, text=hint, foreground="#666", wraplength=self.app.win_width - int(40 * scale),
+                  justify="left").grid(row=model_hint_row, column=0, columnspan=6, sticky="w", pady=(0, 2))
 
         table_frame = ttk.Frame(self)
-        table_frame.grid(row=model_row + 1, column=0, columnspan=6, sticky="ew", pady=(8, 0))
+        table_frame.grid(row=model_hint_row + 1, column=0, columnspan=6, sticky="ew", pady=(6, 0))
         table_frame.columnconfigure(0, weight=1)
 
         header = tk.Frame(table_frame, bg="#e8e8e8")
@@ -602,7 +726,7 @@ class RecognizeTab(ttk.Frame):
         self.rows_frame.columnconfigure(0, weight=1)
 
         pager = ttk.Frame(self)
-        pager.grid(row=model_row + 2, column=0, columnspan=6, sticky="ew", pady=(6, 0))
+        pager.grid(row=model_hint_row + 2, column=0, columnspan=6, sticky="ew", pady=(6, 0))
         ttk.Button(pager, text="←", width=3, command=lambda: self.turn_page(-1)).pack(side="left")
         ttk.Button(pager, text="→", width=3, command=lambda: self.turn_page(1)).pack(side="left", padx=(4, 0))
         ttk.Label(pager, textvariable=self.page_var).pack(side="left", padx=(10, 6))
@@ -612,9 +736,9 @@ class RecognizeTab(ttk.Frame):
         # 状态栏独立一行并允许换行，避免窄窗口下把其它控件挤出去
         ttk.Label(self, textvariable=self.status_var, foreground="#555",
                   wraplength=self.app.win_width - int(40 * scale), justify="left").grid(
-            row=model_row + 3, column=0, columnspan=6, sticky="ew", pady=(4, 0))
+            row=model_hint_row + 3, column=0, columnspan=6, sticky="ew", pady=(4, 0))
 
-        self.columnconfigure(1, weight=1)
+        self.columnconfigure(3, weight=1)
         # 键盘操作：Delete/Backspace 移除、Ctrl+A 全选当前页、Esc 取消选择
         self.bind("<Delete>", lambda _e: self.remove_selected())
         self.bind("<BackSpace>", lambda _e: self.remove_selected())
@@ -626,8 +750,12 @@ class RecognizeTab(ttk.Frame):
         """运行/暂停期间锁定配置；只有终止或整批结束才恢复。"""
         state = "!disabled" if editable else "disabled"
         for widget in (self.btn_folder, self.btn_videos, self.btn_clear, self.lang_combo,
-                       self.format_combo, self.model_combo):
+                       self.format_combo, self.refresh_models_btn):
             widget.state([state])
+        if editable and not self.models:
+            self.model_combo.state(["disabled"])
+        else:
+            self.model_combo.state([state])
         self.stop_button.state(["disabled" if editable else "!disabled"])
 
     # ---------- 选择与右键菜单 ----------
@@ -796,6 +924,43 @@ class RecognizeTab(ttk.Frame):
                 return
         messagebox.showinfo("使用说明", "把视频或文件夹拖进窗口，选择语言后点击“开始处理”即可。")
 
+    def open_model_manual(self) -> None:
+        manual = APP_DIR / "模型使用手册.txt"
+        if manual.is_file():
+            try:
+                os.startfile(str(manual))  # noqa: S606
+                return
+            except OSError as exc:
+                messagebox.showerror("无法打开模型手册", str(exc))
+                return
+        messagebox.showinfo(
+            "模型手册",
+            f"模型手册文件缺失：{manual}\n\n"
+            f"把模型文件夹放入 {APP_DIR / 'models' / self.kind} 后点“刷新模型”即可在下拉框选择。")
+
+    def reload_models(self) -> None:
+        """重新扫描 models/ocr 或 models/asr，无需重启即可扩展模型下拉框。"""
+        if self.runner.running or self.runner.paused:
+            self.status_var.set("任务进行中，请先终止处理再刷新模型")
+            return
+        current = self.model_var.get()
+        self.models = discover_models(self.kind)
+        names = [name for name, _path in self.models]
+        self.model_combo.configure(values=names)
+        if names:
+            self.model_combo.state(["!disabled"])
+            if current not in names:
+                self.model_var.set(names[0])
+                self.app.settings.set(f"{self.kind}_model", names[0])
+            self.refresh_language_options(reload_config=True)
+            self.status_var.set(f"已刷新模型：{len(names)} 个（{'、'.join(names)}）")
+        else:
+            self.model_combo.state(["disabled"])
+            self.model_var.set("未找到模型文件夹")
+            self.refresh_language_options(reload_config=True)
+            self.status_var.set(
+                f"未找到模型：请把模型文件夹放入 {APP_DIR / 'models' / self.kind} 后重试")
+
     # ---------- 选择与校验 ----------
     def _initial_dir(self) -> str:
         last = str(self.app.settings.get("last_dir", "") or "")
@@ -842,8 +1007,38 @@ class RecognizeTab(ttk.Frame):
             return str(APP_DIR / "bin" / "ffmpeg.exe")
         return self.ffmpeg_var.get().strip().strip('"')
 
+    def _apply_language_options(self, preferred_code: str = "auto") -> str:
+        """按当前选中的模型生成“默认语言”下拉框选项，并尽量保留原语言选择。"""
+        model = self.model_path() if self.models else None
+        model_name = model.name if model else ""
+        codes = resolve_language_codes(self.kind, model_name, self._model_language_rules)
+        labels, mapping = build_language_options(codes, self._language_names)
+        self._language_labels = mapping
+        self._language_values = labels
+        preferred = (preferred_code or "auto").strip().casefold()
+        chosen_label = next((label for label, code in mapping.items() if code == preferred), None)
+        if chosen_label is None:
+            chosen_label = labels[0] if labels else "默认语言"
+        if hasattr(self, "lang_combo"):
+            self.lang_combo.configure(values=labels)
+        self.language_var.set(chosen_label)
+        return mapping.get(chosen_label, "auto")
+
+    def refresh_language_options(self, reload_config: bool = False) -> None:
+        if reload_config:
+            self._language_names, self._model_language_rules = load_language_config()
+        self._apply_language_options(self.language_code())
+
+    def _on_language_selected(self, _event=None) -> None:
+        self.app.settings.set(f"{self.kind}_language", self.language_code())
+
+    def _on_model_selected(self, _event=None) -> None:
+        self.app.settings.set(f"{self.kind}_model", self.model_var.get())
+        self.refresh_language_options()
+        self.app.settings.set(f"{self.kind}_language", self.language_code())
+
     def language_code(self) -> str:
-        return LANGUAGE_CHOICES.get(self.language_var.get(), "auto")
+        return self._language_labels.get(self.language_var.get(), "auto")
 
     def model_path(self) -> Path | None:
         """界面模型下拉框选中的模型文件夹（未选择时取第一个可用模型）。"""
