@@ -196,7 +196,6 @@ def main() -> int:
                      message=f"画面模型文件夹无效（需要包含 det/ 与 rec/）：{model_dir}")
                 return 2
             config.model_dir = str(model_dir)
-            config.models_root = str(model_dir)
             # 显式指定了模型目录，不再回退到 config.ini 里可能存在的单个 det/rec 路径
             config.detection_model_dir = ""
             config.recognition_model_dir = ""
