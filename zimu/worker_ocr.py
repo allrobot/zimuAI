@@ -151,8 +151,8 @@ def main() -> int:
     parser.add_argument("--ffmpeg", default="")
     parser.add_argument("--app-root", default="")
     parser.add_argument("--model", default="", help="画面模型文件夹（含 det/rec 子目录）")
-    parser.add_argument("--format", default="srt",
-                        choices=["srt", "ass", "ssa", "vtt", "sub", "idx"])
+    parser.add_argument("--format", default="ass",
+                        choices=["ass", "srt", "ssa", "vtt", "sub", "idx"])
     args = parser.parse_args()
 
     if args.ffmpeg:

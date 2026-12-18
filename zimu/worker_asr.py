@@ -226,6 +226,88 @@ def read_wav_audio(path: Path):
     return audio
 
 
+def _energy_speech_spans(audio, sample_rate: int = 16000) -> list[tuple[float, float]]:
+    """回退方案：按 20ms 帧 RMS 能量找语音区间。"""
+    import numpy as np
+
+    step = max(1, int(0.02 * sample_rate))
+    usable = len(audio) // step * step
+    if usable <= 0:
+        return []
+    frames = audio[:usable].reshape(-1, step)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    floor = float(np.percentile(rms, 10))
+    peak = float(np.percentile(rms, 95))
+    threshold = max(0.003, floor + max(peak - floor, 0.01) * 0.08)
+    active = rms >= threshold
+    step_seconds = step / sample_rate
+    spans = []
+    start = None
+    for index, is_active in enumerate(active):
+        if is_active and start is None:
+            start = index
+        elif not is_active and start is not None:
+            spans.append((start * step_seconds, index * step_seconds))
+            start = None
+    if start is not None:
+        spans.append((start * step_seconds, len(active) * step_seconds))
+    return spans
+
+
+def _speech_spans(audio, sample_rate: int = 16000) -> tuple[list[tuple[float, float]], bool]:
+    """优先使用 faster-whisper 随包的 Silero VAD（抗音乐/噪声更强），失败时回退能量检测。"""
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+        options = VadOptions(
+            threshold=0.45,
+            neg_threshold=0.28,
+            min_speech_duration_ms=80,
+            min_silence_duration_ms=180,
+            speech_pad_ms=60,
+        )
+        chunks = get_speech_timestamps(audio, vad_options=options, sampling_rate=sample_rate)
+        spans = [
+            (float(item["start"]) / sample_rate, float(item["end"]) / sample_rate)
+            for item in chunks
+            if item.get("end", 0) > item.get("start", 0)
+        ]
+        if spans:
+            return spans, True
+    except Exception:  # noqa: BLE001 无 faster-whisper/ONNX 或模型加载失败时走能量兜底
+        pass
+    return _energy_speech_spans(audio, sample_rate), False
+
+
+def trim_cues_to_speech(cues: list[tuple[float, float, str]], audio,
+                        sample_rate: int = 16000) -> list[tuple[float, float, str]]:
+    """通用兜底：按语音活动区间裁掉字幕末尾拖进静音段的时间。
+
+    优先用 Silero VAD（抗背景音乐/噪声），不可用时退化为能量检测；
+    不依赖具体 ASR 模型的时间戳行为；只裁剪明显落在静音里的尾部（>=0.30 秒），
+    保留 0.12~0.18 秒余量，避免切断尾音，也不会改动本来正常的字幕。
+    """
+    if not cues or audio is None or len(audio) == 0:
+        return cues
+    spans, used_vad = _speech_spans(audio, sample_rate)
+    if not spans:
+        return cues
+    pad = 0.12 if used_vad else 0.18
+    trimmed_cues = []
+    for start, end, text in cues:
+        speech_end = start
+        for span_start, span_end in spans:
+            overlap = min(end, span_end) - max(start, span_start)
+            # 忽略只在句尾擦到一点点的人声段（通常是下一句起点），避免把拖尾误判成语音
+            if overlap >= 0.12:
+                speech_end = max(speech_end, min(end, span_end))
+        if speech_end > start:
+            trimmed_end = min(end, speech_end + pad)
+            if end - trimmed_end >= 0.30 and trimmed_end - start >= 0.15:
+                end = trimmed_end
+        trimmed_cues.append((start, end, text))
+    return trimmed_cues
+
+
 def split_audio(audio, sample_rate: int = 16000, max_seconds: float = PARAKEET_CHUNK_SECONDS):
     """长音频切段：优先在静音处下刀，返回 [(起始偏移秒, 片段数组)]。"""
     import numpy as np
@@ -339,7 +421,7 @@ def main() -> int:
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--model", default="", help="模型文件夹（Whisper 或 Parakeet）")
     parser.add_argument("--app-root", default="", help="程序目录（用于查找内置模型）")
-    parser.add_argument("--format", default="srt",
+    parser.add_argument("--format", default="ass",
                         choices=["srt", "ass", "ssa", "vtt", "sub", "idx"])
     args = parser.parse_args()
     add_cuda_dll_dirs(args.app_root)
@@ -465,6 +547,8 @@ def main() -> int:
                                 last_report = now
                                 percent = min(99, int(float(segment.end) / duration * 100))
                                 emit(event="stage", index=index, text=f"识别语音 {percent}%")
+                    # 通用兜底：无论 Whisper / Parakeet 或以后新增的模型，末尾静音都裁掉
+                    cues = trim_cues_to_speech(cues or [], read_wav_audio(audio_path))
                 break
             except Exception as exc:  # noqa: BLE001
                 lowered = str(exc).lower()

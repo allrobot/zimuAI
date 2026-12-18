@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""识别视频画面下方的硬字幕，输出 SRT 与诊断 JSON。"""
+"""识别视频画面文字（默认整帧任意位置，可配置仅底部字幕带），输出 ASS/其它字幕与诊断。"""
 from __future__ import annotations
 
 import bisect
@@ -26,7 +26,7 @@ from tools.subtitle_tools import (SubtitleSegment, check_ffmpeg, detect_fps, gen
 from tools.subtitle_filter import clean_segments, load_filter_config
 
 
-ALGORITHM_VERSION = 20
+ALGORITHM_VERSION = 22
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}
 LANGUAGE_ALIASES = {
     "0": "auto", "默认": "auto", "默认语言": "auto", "自动": "auto", "智能": "auto", "auto": "auto",
@@ -156,7 +156,10 @@ def _ascii_model_dir(real_dir: str, category: str = "ocr") -> str:
 @dataclass
 class OCRConfig:
     device: str = "gpu"
+    # full = 整帧识别所有画面文字（任意位置/字号）；bottom = 只识别底部字幕带（旧行为）
+    scan_scope: str = "full"
     bottom_ratio: float = 0.4
+    min_confidence: float = 0.38
     sample_interval: float = 0.3
     ocr_batch_size: int = 16
     max_width: int = 1280
@@ -223,6 +226,8 @@ class WorkSegment:
     choice: TextChoice
     start: float = 0.0
     end: float = 0.0
+    # 归一化坐标 (x1, y1, x2, y2)，用于 ASS 按原画面位置/字号排版
+    box: Optional[tuple[float, float, float, float]] = None
     refined_start: list[Observation] = field(default_factory=list)
     refined_end: list[Observation] = field(default_factory=list)
     representatives: list[Observation] = field(default_factory=list)
@@ -248,12 +253,12 @@ def load_ocr_config() -> OCRConfig:
         parser.read(config_path, encoding="utf-8")
     section = parser["hardsub_ocr"] if parser.has_section("hardsub_ocr") else {}
     for name in (
-        "device", "detection_model_name", "recognition_model_name",
+        "device", "scan_scope", "detection_model_name", "recognition_model_name",
         "detection_model_dir", "recognition_model_dir", "models_root", "model_dir",
     ):
         if name in section:
             setattr(config, name, section.get(name).strip())
-    for name in ("bottom_ratio", "sample_interval"):
+    for name in ("bottom_ratio", "min_confidence", "sample_interval"):
         if name in section:
             setattr(config, name, section.getfloat(name))
     for name in ("ocr_batch_size", "max_width"):
@@ -261,8 +266,13 @@ def load_ocr_config() -> OCRConfig:
             setattr(config, name, section.getint(name))
     if "save_review_images" in section:
         config.save_review_images = section.getboolean("save_review_images")
-    if not 0.1 <= config.bottom_ratio <= 0.8:
-        raise ValueError("hardsub_ocr.bottom_ratio 必须在 0.1 到 0.8 之间")
+    if config.scan_scope.lower() not in ("full", "bottom"):
+        raise ValueError("hardsub_ocr.scan_scope 只能是 full 或 bottom")
+    config.scan_scope = config.scan_scope.lower()
+    if not 0.1 <= config.bottom_ratio <= 1.0:
+        raise ValueError("hardsub_ocr.bottom_ratio 必须在 0.1 到 1.0 之间")
+    if not 0.0 <= config.min_confidence <= 1.0:
+        raise ValueError("hardsub_ocr.min_confidence 必须在 0.0 到 1.0 之间")
     if config.sample_interval <= 0 or config.ocr_batch_size <= 0 or config.max_width < 640:
         raise ValueError("硬字幕 OCR 的采样间隔、批大小或缩放宽度配置无效")
     config.models_root = _resolve_project_path(config.models_root)
@@ -485,6 +495,24 @@ def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence
     return {key for key, count in presence.items() if count / total >= min_persistence}
 
 
+def _detect_static_overlay_keys(per_frame_lines: list[list[OCRLine]],
+                                min_persistence: float = 0.75, min_frames: int = 8) -> set:
+    """识别整段视频几乎一直停在同一位置的文字（台标/固定招牌/水印），任何区域都抑制。"""
+    total = len(per_frame_lines)
+    if total < min_frames:
+        return set()
+    presence: dict[tuple, int] = {}
+    for lines in per_frame_lines:
+        seen: set[tuple] = set()
+        for line in lines:
+            if len(_normalize_text(line.text)) < 2:
+                continue
+            seen.add(_watermark_key(line))
+        for key in seen:
+            presence[key] = presence.get(key, 0) + 1
+    return {key for key, count in presence.items() if count / total >= min_persistence}
+
+
 def _is_suppressed_watermark(line: OCRLine, watermark_keys: set) -> bool:
     """判断一行是否应作为水印抑制：精确命中持续性键，或邻近水印锚点且文本相似/子串。
 
@@ -643,6 +671,47 @@ def _choose_text(observations: list[Observation]) -> TextChoice:
     return TextChoice(selected["texts"][representative_index], confidence, support, needs_review, diagnostics)
 
 
+def _compute_segment_box(observations: list[Observation], text: str) -> Optional[tuple[float, float, float, float]]:
+    """按字幕各行文本跨帧收集检测框并取中位数，返回整块文字的归一化外接框。"""
+    targets = [_normalize_text(part) for part in text.split("\n") if part.strip()]
+    if not targets:
+        return None
+    per_target: list[list[tuple[float, float, float, float]]] = [[] for _ in targets]
+    for obs in observations:
+        for line in obs.lines:
+            norm = _normalize_text(line.text)
+            if not norm:
+                continue
+            best_index, best_score = -1, 0.0
+            for index, target in enumerate(targets):
+                if norm == target:
+                    best_index, best_score = index, 1.0
+                    break
+                score = _text_similarity(norm, target)
+                if score > best_score:
+                    best_index, best_score = index, score
+            if best_index >= 0 and best_score >= 0.72:
+                per_target[best_index].append(line.box)
+    boxes: list[tuple[float, float, float, float]] = []
+    for collected in per_target:
+        if not collected:
+            continue
+        boxes.append(tuple(sorted(item[axis] for item in collected)[len(collected) // 2]
+                           for axis in range(4)))
+    if not boxes:
+        fallback = [obs.box for obs in observations if obs.box is not None]
+        if not fallback:
+            return None
+        return (
+            min(box[0] for box in fallback), min(box[1] for box in fallback),
+            max(box[2] for box in fallback), max(box[3] for box in fallback),
+        )
+    return (
+        min(box[0] for box in boxes), min(box[1] for box in boxes),
+        max(box[2] for box in boxes), max(box[3] for box in boxes),
+    )
+
+
 def _build_segments(observations: list[Observation], video_end: float,
                     sample_times: Optional[list[float]] = None) -> list[WorkSegment]:
     """两点确认切换；相似的稳定新文本也可独立成段。
@@ -749,6 +818,7 @@ def _build_segments(observations: list[Observation], video_end: float,
         segment = WorkSegment(
             observations=[obs for _, obs in group], start_index=start_index,
             end_index=end_index, choice=choice, start=group[0][1].time, end=next_time,
+            box=_compute_segment_box(members, choice.text),
         )
         if segment.end > segment.start:
             segments.append(segment)
@@ -789,6 +859,7 @@ def _split_streaming_overlay_segments(segments: list[WorkSegment]) -> list[WorkS
                 observations=seg.observations,
                 start_index=seg.start_index, end_index=seg.end_index,
                 choice=choice, start=seg.start, end=seg.end,
+                box=_compute_segment_box(seg.observations, text_content) or seg.box,
             )
             split.boundary_diagnostics = dict(seg.boundary_diagnostics)
             split.review_reasons = list(seg.review_reasons)
@@ -840,6 +911,30 @@ class HardSubtitleOCR:
         if not _is_ascii_path(os.environ.get("PADDLE_PDX_CACHE_HOME", "")):
             os.environ["PADDLE_PDX_CACHE_HOME"] = str(cache_home)
         Path(config.models_root).mkdir(parents=True, exist_ok=True)
+        self.engine_kind = "paddle"
+        self._manga = None
+        self.device = "cpu"
+        self.device_label = "CPU"
+        self.device_note = ""
+        self._watermark_keys: set = set()
+        self._subtitle_band: Optional[tuple[float, float]] = None
+        # PP-OCRv6-Manga ONNX 模型：艺术字/竖排日文、中文增强；不依赖 Paddle
+        if config.model_dir:
+            manga_dir = Path(config.model_dir)
+            if (manga_dir / "det" / "manga_det.onnx").is_file() and (
+                    manga_dir / "rec" / "manga_rec.onnx").is_file():
+                from tools.manga_ocr import MangaOCR
+                self._manga = MangaOCR(manga_dir)
+                self.engine_kind = "manga"
+                self.device_label = "CPU (PP-OCRv6-Manga ONNX)"
+                self.device_note = "已加载 PP-OCRv6-Manga（艺术字/竖排增强，CPU ONNX 推理）"
+                self._ocr_class = None
+                self._ocr_kwargs = {}
+                try:
+                    self.runtime_versions = {"onnxruntime": importlib.metadata.version("onnxruntime")}
+                except importlib.metadata.PackageNotFoundError:
+                    self.runtime_versions = {"onnxruntime": "unknown"}
+                return
         try:
             # 先加载 torch（若已安装）：torch 与 Paddle 带同名 CUDA/cuDNN DLL，
             # 若先加载 Paddle，再由 modelscope 触发导入 torch，会因 DLL 冲突报 WinError 127
@@ -913,8 +1008,6 @@ class HardSubtitleOCR:
         if det_dir and rec_dir:
             os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
         self.device = device
-        self._watermark_keys: set = set()
-        self._subtitle_band: Optional[tuple[float, float]] = None
         try:
             paddle_version = importlib.metadata.version("paddlepaddle-gpu")
         except importlib.metadata.PackageNotFoundError:
@@ -927,7 +1020,6 @@ class HardSubtitleOCR:
         self._ocr_class = PaddleOCR
         self._ocr_kwargs = kwargs
         self.device_note = pre_note
-        self.device_label = "CPU"
         if device.startswith("gpu"):
             try:
                 gpu_name = paddle.device.cuda.get_device_name(0)
@@ -958,6 +1050,12 @@ class HardSubtitleOCR:
         return ""
 
     def _predict(self, images: list[np.ndarray]) -> list[dict]:
+        if self.engine_kind == "manga" and self._manga is not None:
+            payloads = []
+            for image in images:
+                texts, scores, boxes = self._manga.recognize(image)
+                payloads.append({"rec_texts": texts, "rec_scores": scores, "rec_boxes": boxes})
+            return payloads
         try:
             results = self.ocr.predict(input=images)
         except Exception as exc:  # noqa: BLE001
@@ -988,8 +1086,10 @@ class HardSubtitleOCR:
                 text = _strip_kana_for_zh(text)
             if not text or not _is_target_language(text, self.language):
                 continue
+            if not any(char.isalnum() for char in text):
+                continue  # 误检控制：过滤纯符号/装饰线
             score = float(scores[index]) if index < len(scores) else 0.0
-            if score < 0.25:
+            if score < self.config.min_confidence:
                 continue
             raw_box = boxes[index] if index < len(boxes) else None
             if raw_box is None and index < len(polys):
@@ -1002,11 +1102,14 @@ class HardSubtitleOCR:
             if flat.size < 4:
                 continue
             x1, y1, x2, y2 = map(float, flat[:4])
+            # bottom 模式输入是底部裁剪图，这里换算回整帧归一化坐标，保证 ASS 定位一致
+            offset_y = 0.0 if self.config.scan_scope == "full" else 1.0 - self.config.bottom_ratio
+            scale_y = 1.0 if self.config.scan_scope == "full" else self.config.bottom_ratio
             box = (
                 max(0.0, min(1.0, min(x1, x2) / width)),
-                max(0.0, min(1.0, min(y1, y2) / height)),
+                max(0.0, min(1.0, offset_y + min(y1, y2) / height * scale_y)),
                 max(0.0, min(1.0, max(x1, x2) / width)),
-                max(0.0, min(1.0, max(y1, y2) / height)),
+                max(0.0, min(1.0, offset_y + max(y1, y2) / height * scale_y)),
             )
             if box[2] <= box[0] or box[3] <= box[1]:
                 continue
@@ -1022,14 +1125,15 @@ class HardSubtitleOCR:
         # 字幕带过滤：只保留落在估计字幕垂直带内的行，排除 OP 标题、店招、名牌等上方文本，
         # 避免它们被行分组的小间隙链污染进下方字幕（“雷同字幕”的根因）。
         band = getattr(self, "_subtitle_band", None)
-        if band is not None:
+        if self.config.scan_scope == "bottom" and band is not None:
             band_center, band_half = band
             lines = [line for line in lines
                      if band_center - band_half <= line.center_y <= band_center + band_half]
         # 过滤行高异常大的行（标题卡 / 大字招牌），避免其吸走远处行。
-        # 阈值放到 0.30：中文字幕行常与画面上方日文背景字粘连成同一检测框，
-        # bbox 高度会被撑到 0.25~0.29，旧阈值 0.25 会把整条中文字幕误杀。
-        lines = [line for line in lines if line.height <= 0.30]
+        # full 模式允许更大字号/艺术字；bottom 模式沿用 0.30 防止粘连背景字误杀字幕。
+        height_limit = 0.65 if self.config.scan_scope == "full" else 0.30
+        lines = [line for line in lines
+                 if 0.012 <= line.height <= height_limit and (line.box[2] - line.box[0]) >= 0.012]
         lines.sort(key=lambda line: (line.center_y, line.box[0]))
         groups: list[list[OCRLine]] = []
         for line in lines:
@@ -1040,7 +1144,11 @@ class HardSubtitleOCR:
             gap = line.box[1] - previous.box[3]
             # 分组间隙上限，防止（过滤残留的）超大行把远处行链进字幕组。
             threshold = min(max(previous.height, line.height), 0.22) * 1.7
-            if gap <= threshold:
+            group_left = min(item.box[0] for item in groups[-1])
+            group_right = max(item.box[2] for item in groups[-1])
+            horizontal_gap = max(line.box[0] - group_right, group_left - line.box[2], 0.0)
+            same_block_horizontally = horizontal_gap <= max(previous.height, line.height) * 1.5
+            if gap <= threshold and same_block_horizontally:
                 groups[-1].append(line)
             else:
                 groups.append([line])
@@ -1097,8 +1205,9 @@ class HardSubtitleOCR:
 
     def _crop_frame(self, frame) -> np.ndarray:
         image = frame.to_ndarray(format="bgr24")
-        top = int(image.shape[0] * (1.0 - self.config.bottom_ratio))
-        image = image[top:, :]
+        if self.config.scan_scope == "bottom":
+            top = int(image.shape[0] * (1.0 - self.config.bottom_ratio))
+            image = image[top:, :]
         if image.shape[1] > self.config.max_width:
             scale = self.config.max_width / image.shape[1]
             image = cv2.resize(image, (self.config.max_width, round(image.shape[0] * scale)), interpolation=cv2.INTER_AREA)
@@ -1175,9 +1284,13 @@ class HardSubtitleOCR:
             if frame_count % 1200 == 0:
                 print(f"\r  采样 {timestamp:.1f} 秒，已识别 {len(per_frame)} 帧", end="", flush=True)
         flush()
-        watermark_keys = _detect_watermark_keys([lines for _, lines in per_frame])
+        watermark_keys = (_detect_watermark_keys([lines for _, lines in per_frame])
+                          | _detect_static_overlay_keys([lines for _, lines in per_frame]))
         self._watermark_keys = watermark_keys
-        self._subtitle_band = _detect_subtitle_band([lines for _, lines in per_frame])
+        self._subtitle_band = (
+            _detect_subtitle_band([lines for _, lines in per_frame])
+            if self.config.scan_scope == "bottom" else None
+        )
         observations: list[Observation] = []
         self._last_sample_times = sorted(ts for ts, _ in per_frame)
         for ts, lines in per_frame:
@@ -1424,7 +1537,8 @@ class HardSubtitleOCR:
         # 例：NETFLIX シリーズ横幅 cy≈0.84 与 reporter 底部字幕 cy≈0.68
         #  被合并成一条 SRT cue，拆成两条同 timing 的 cue 以匹配 GT 的并行结构。
         segments = _split_streaming_overlay_segments(segments)
-        output_segments = [SubtitleSegment(seg.start, seg.end, seg.choice.text) for seg in segments]
+        output_segments = [SubtitleSegment(seg.start, seg.end, seg.choice.text, box=seg.box)
+                           for seg in segments]
         review_images = []
         diagnostics = []
         for index, segment in enumerate(segments, 1):
@@ -1435,6 +1549,7 @@ class HardSubtitleOCR:
             diagnostics.append({
                 "id": index, "start": round(segment.start, 6), "end": round(segment.end, 6),
                 "text": segment.choice.text,
+                "box": [round(value, 4) for value in segment.box] if segment.box else None,
                 "confidence": round(segment.choice.confidence, 6),
                 "support": round(segment.choice.support, 6),
                 "needs_review": needs_review, "review_reasons": reasons,
@@ -1462,6 +1577,7 @@ def _fingerprint(video_path: Path, language: str, config: OCRConfig) -> str:
     stat = video_path.stat()
     payload = {
         "video_size": stat.st_size, "video_mtime_ns": stat.st_mtime_ns, "language": language,
+        "scan_scope": config.scan_scope, "min_confidence": config.min_confidence,
         "bottom_ratio": config.bottom_ratio, "sample_interval": config.sample_interval,
         "max_width": config.max_width, "detection_model": config.detection_model_name,
         "recognition_model": config.recognition_model_name, "algorithm": ALGORITHM_VERSION,
@@ -1469,10 +1585,10 @@ def _fingerprint(video_path: Path, language: str, config: OCRConfig) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def recognize_screen_subtitles(target_dir: str, language: str, output_format: str = "srt") -> dict:
+def recognize_screen_subtitles(target_dir: str, language: str, output_format: str = "ass") -> dict:
     """批量处理当前层视频。language 支持默认语言（自动判定）/中/英/日及对应别名。
 
-    output_format：字幕输出格式（srt/ass/ssa/vtt/sub/idx），默认 srt。
+    output_format：字幕输出格式（srt/ass/ssa/vtt/sub/idx），默认 ass（保留原画面位置与字号）。
     输出约定：
     - 字幕写成 <视频名>.<格式>；同名已存在则自动改名避让（<视频名>.ocr.<格式>、.ocr2.<格式>…），绝不覆盖原字幕。
     - 诊断 JSON 与复核截图等附属文件统一放到系统 TEMP（%TEMP%\\Cursor_Tools_subtitles）。
@@ -1555,6 +1671,7 @@ def recognize_screen_subtitles(target_dir: str, language: str, output_format: st
                 "recognition_model": config.recognition_model_name,
                 "runtime_versions": engine.runtime_versions,
                 "parameters": {
+                    "scan_scope": config.scan_scope, "min_confidence": config.min_confidence,
                     "bottom_ratio": config.bottom_ratio, "sample_interval": config.sample_interval,
                     "ocr_batch_size": config.ocr_batch_size, "max_width": config.max_width,
                 },

@@ -16,6 +16,7 @@
     config.ini
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,30 @@ def copy_tree(source: Path, target: Path) -> None:
     shutil.copytree(source, target)
 
 
+def sync_tree(source: Path, target: Path) -> tuple[int, int]:
+    """增量同步目录：只复制新增或大小/修改时间变化的文件，避免重复拷贝数 GB 运行时。"""
+    if not target.is_dir():
+        copy_tree(source, target)
+        return 0, 0
+    copied = 0
+    for root, _dirs, files in os.walk(source):
+        relative = Path(root).relative_to(source)
+        target_dir = target / relative
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            src = Path(root) / name
+            dst = target_dir / name
+            try:
+                if (dst.is_file() and dst.stat().st_size == src.stat().st_size
+                        and int(dst.stat().st_mtime) == int(src.stat().st_mtime)):
+                    continue
+                shutil.copy2(src, dst)
+                copied += 1
+            except OSError:
+                continue
+    return copied, 0
+
+
 def main() -> None:
     print("[1/5] PyInstaller 打包界面（暂存到 dist\\_app）…")
     run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
@@ -65,7 +90,7 @@ def main() -> None:
             shutil.copy2(doc, OUT / doc_name)
     tools_out = OUT / "tools"
     tools_out.mkdir(exist_ok=True)
-    for name in ("__init__.py", "hardsub_ocr.py", "subtitle_tools.py", "subtitle_filter.py"):
+    for name in ("__init__.py", "hardsub_ocr.py", "subtitle_tools.py", "subtitle_filter.py", "manga_ocr.py"):
         shutil.copy2(HERE / "tools" / name, tools_out / name)
     shutil.copy2(HERE / "config.ini", OUT / "config.ini")
 
@@ -139,19 +164,21 @@ def main() -> None:
         if not (whisper_dst / "model.bin").is_file():
             print("  [警告] 未找到 Whisper 模型，语音识别将需要联网下载")
 
-    print("[5/5] 同步便携运行时（从 zimu 根目录复制到 dist\\SubtitleStudio）…")
+    print("[5/5] 同步便携运行时（从 zimu 根目录增量同步到 dist\\SubtitleStudio）…")
     missing = []
     for name in ("runtime_ocr", "runtime_ocr129", "runtime_asr"):
         source = HERE / name
         destination = OUT / name
-        if (destination / "python.exe").is_file():
-            print(f"  已有运行时，跳过：{name}")
-            continue
-        if (source / "python.exe").is_file():
-            print(f"  复制运行时：{name}")
-            copy_tree(source, destination)
-        else:
+        if not (source / "python.exe").is_file():
             missing.append(name)
+            continue
+        if not (destination / "python.exe").is_file():
+            print(f"  首次复制运行时：{name}")
+        copied, _ = sync_tree(source, destination)
+        if copied:
+            print(f"  已同步运行时：{name}（更新 {copied} 个文件）")
+        else:
+            print(f"  运行时已是最新：{name}")
     if missing:
         print(f"  [警告] 缺少 {missing}，请先运行 python build_portable_envs.py")
     else:

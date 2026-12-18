@@ -34,11 +34,11 @@ def build_ocr_env(env: Path, index: str) -> str:
     if not (env / "python.exe").is_file():
         run(["conda", "create", "-p", str(env), "python=3.11", "-y"])
     python = str(env / "python.exe")
-    if subprocess.run([python, "-c", "import paddleocr"], capture_output=True).returncode != 0:
+    if subprocess.run([python, "-c", "import paddleocr, onnxruntime"], capture_output=True).returncode != 0:
         run([python, "-m", "pip", "install", "--no-warn-script-location",
              "paddlepaddle-gpu==3.3.0", "-i", index, "--extra-index-url", PYPI])
         run([python, "-m", "pip", "install", "--no-warn-script-location",
-             "paddleocr==3.7.0", "paddlex==3.7.2", "av==16.1.0", "-i", PYPI])
+             "paddleocr==3.7.0", "paddlex==3.7.2", "av==16.1.0", "onnxruntime", "-i", PYPI])
     return python
 
 

@@ -1,214 +1,116 @@
 AI 字幕工作台 · 模型使用手册
 ================================================================
 
-本手册说明：模型放在哪里、界面下拉框怎么扩展、支持哪些模型类型、如何从
-hf-mirror.com 下载模型，以及常见问题。
+一、放在哪里、怎么扩展
+  · 画面模型：models\ocr\<模型名>\（必须含 det\ 与 rec\ 两个子目录）
+  · 语音模型：models\asr\<模型名>\
+  · 把下载好的模型文件夹放进对应目录，回到界面点【刷新模型】，
+    下拉框会立即出现新模型；选中后自动记忆到 app_config.json。
+  · 建议模型文件夹名只用英文、数字、下划线、短横线。
+  · 源码版根目录为 zimu\，打包版根目录为 SubtitleStudio\，两者目录结构相同。
 
-一、界面操作（30 秒看懂）
-----------------------------------------------------------------
-1. 每个识别选项卡第三行是“模型”下拉框：
-     字幕识别（画面） → 列出 models\ocr\ 下的画面模型
-     字幕识别（语音） → 列出 models\asr\ 下的语音模型
-2. 下载好模型文件夹放进对应目录后，点下拉框右边的【刷新模型】，
-   不用重启程序，下拉框会立刻列出新模型；选中即可使用。
-3. 点【模型手册】打开本文件。
-4. 选中的模型会自动记住（保存在程序目录 app_config.json 的 ocr_model /
-   asr_model 字段），下次启动仍使用它。
-5. 模型目录以“程序所在目录”为根：
-     源码运行：     <...>\Cursor_Tools\zimu\models\ocr 与 models\asr
-     打包后的程序： <...>\SubtitleStudio\models\ocr 与 models\asr
-   同一个文件夹名会原样显示在下拉框里，建议使用英文、数字、下划线、短横线。
-6. “默认语言”下拉框会按当前选中的模型动态显示支持的语言，不支持的选项不会出现：
-      PP-OCRv6_medium          50 种：中文、英语、日语 + 47 种拉丁语系语言
-      faster-whisper-large-v3  100 种：Whisper 支持的全部语言（含中文、粤语、英语、日语、韩语等）
-      parakeet-tdt-0.6b-v3     25 种：保加利亚语、捷克语、丹麦语、德语、希腊语、英语、西班牙语、
-                               爱沙尼亚语、芬兰语、法语、克罗地亚语、匈牙利语、意大利语、立陶宛语、
-                               拉脱维亚语、马耳他语、荷兰语、波兰语、葡萄牙语、罗马尼亚语、俄语、
-                               斯洛伐克语、斯洛文尼亚语、瑞典语、乌克兰语
-   模型与语言的对应关系在 config.ini 的 [model_languages] 中维护，可自行增删；
-   语言代码的显示名称在 config.ini 的 [language_names] 中维护；改完点【刷新模型】即可重新加载。
-   画面识别选“默认语言”时自动判定主要针对中文/英文/日文，其它语言建议显式选择对应语言。
+二、画面模型（OCR）
+  1) 目录格式
+     models\ocr\<模型名>\
+       det\  inference.json / inference.pdiparams / inference.yml
+       rec\  inference.json / inference.pdiparams / inference.yml
+       model.json（可选）
+     缺 det\ 或 rec\，或缺少 inference.* 文件，不会出现在下拉框。
 
-二、画面硬字幕模型（OCR，放在 models\ocr）
-----------------------------------------------------------------
-【目录格式】必须同时包含 det 与 rec 两个子目录，且各自有 inference.* 文件：
+  2) 当前内置：PP-OCRv6_medium（已是 PP-OCRv6 最高质量档）
+     官方只有 tiny < small < medium 三档，不存在 PP-OCRv6_large/server；
+     PP-OCRv6_medium 精度高于上一代 PP-OCRv5_server，无需再找更高档。
 
-    models\ocr\<模型名>\
-        det\  inference.json  inference.pdiparams  inference.yml
-        rec\  inference.json  inference.pdiparams  inference.yml
-        model.json（可选，见下文“模型名配置”）
+  3) 下载其它 OCR 模型（hf-mirror 镜像）
+     在 zimu（或 SubtitleStudio）目录打开 PowerShell：
 
-缺 det\ 或 rec\ 的文件夹不会出现在下拉框里。
+       $env:HF_ENDPOINT = "https://hf-mirror.com"
+       $py = ".\runtime_asr\python.exe"
+       & $py -m huggingface_hub.cli.hf download PaddlePaddle/PP-OCRv6_small_det `
+           --local-dir .\models\ocr\PP-OCRv6_small\det
+       & $py -m huggingface_hub.cli.hf download PaddlePaddle/PP-OCRv6_small_rec `
+           --local-dir .\models\ocr\PP-OCRv6_small\rec
 
-【当前内置：PP-OCRv6_medium 就是最高质量档】
-  PP-OCRv6 官方只分三档：tiny（最小最快）< small < medium（最高质量）。
-  后缀 medium 是档位名称，不是“中等偏下”；官方说明 PP-OCRv6_medium 的
-  检测/识别精度比上一代 PP-OCRv5_server 还高 4.6% / 5.1%。
-  所以现在 models\ocr\PP-OCRv6_medium 已经是 PP-OCRv6 的最高质量模型，
-  不需要也不存在更高档的 PP-OCRv6_large / server。
-  如果以后想更快，可以按下面的方法加 small 或 tiny 做对比。
+     想要更快可把 small 换成 tiny；det 与 rec 必须同档成对，不能混用。
+     浏览器下载同理：打开 hf-mirror.com/PaddlePaddle/PP-OCRv6_small_det/tree/main
+     下载三个 inference 文件放入 det\；rec 同理放入 rec\，然后点【刷新模型】。
 
-【下载 PP-OCRv6_small（更快档，可选）】
-  在 zimu 文件夹（或打包后的 SubtitleStudio 文件夹）打开 PowerShell：
+  4) 可选 model.json
+     需要指定 PaddleOCR 内部模型名时，在 <模型名>\model.json 写：
+       {"detection_model_name": "PP-OCRv6_small_det",
+        "recognition_model_name": "PP-OCRv6_small_rec"}
 
-    $env:HF_ENDPOINT = "https://hf-mirror.com"
-    $py = ".\runtime_asr\python.exe"
+  5) 艺术字/竖排增强模型：PP-OCRv6-Manga（内置可选）
+     位于 models\ocr\PP-OCRv6-Manga\，包含 det\manga_det.onnx、rec\manga_rec.onnx、
+     ppocrv6_dict.txt；模型下拉框会自动出现，也可在 config.ini 指定：
+       model_dir=models/ocr/PP-OCRv6-Manga
+     适合动画/漫画、粗描边艺术字、竖排日文/中文；支持 ja/zh/en，使用 CPU ONNX，
+     速度慢于 GPU 的 PP-OCRv6_medium，普通视频仍推荐 medium。
+     重新下载：hf-mirror.com/neavo/PP-OCRv6-Manga 的 det\manga_det.onnx、
+     rec\manga_rec.onnx、ppocrv6_dict.txt 放入同名目录即可。
 
-    & $py -m huggingface_hub.cli.hf download PaddlePaddle/PP-OCRv6_small_det `
-        --local-dir .\models\ocr\PP-OCRv6_small\det
-    & $py -m huggingface_hub.cli.hf download PaddlePaddle/PP-OCRv6_small_rec `
-        --local-dir .\models\ocr\PP-OCRv6_small\rec
+  6) 画面扫描、误检控制与 ASS 定位
+     config.ini [hardsub_ocr] 默认 scan_scope=full：整帧扫描任意位置/字号文字，
+     并把检测框写入 ASS 的 \pos 与 \fs，保持原画面位置和大致字号，重叠字幕自动上下避让。
+     只想识别底部字幕时改成 scan_scope=bottom（bottom_ratio 控制范围）。
+     误检控制：min_confidence（默认 0.38）过滤低置信文字；整段静止的台标/招牌、角标、
+     过小文字和纯符号噪声会被自动过滤。仍然误检时可调高 min_confidence 或改 scan_scope=bottom。
 
-  想要 tiny 档就把两处 small 换成 tiny；想让 medium 单独放一份也可以把
-  PP-OCRv6_medium_det / PP-OCRv6_medium_rec 按同样方法下载到
-  models\ocr\PP-OCRv6_medium\det 与 rec。
-  注意：det 与 rec 必须成对、同一档位，不要混用。
-
-【不想用命令行？浏览器下载】
-  打开 https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_det/tree/main
-  下载 inference.json、inference.pdiparams、inference.yml 三个文件，放进
-  models\ocr\PP-OCRv6_small\det\；rec 同理：
-  https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec/tree/main
-  放进 models\ocr\PP-OCRv6_small\rec\。然后回到界面点【刷新模型】。
-
-【模型名配置（少见）】
-  正常不需要写 model.json：程序默认使用目录里的 det\ 与 rec\ 推理文件。
-  如果某个 PaddleOCR 模型需要指定内部模型名，可在 <模型名>\model.json 写：
-
-    {"detection_model_name": "PP-OCRv6_small_det",
-     "recognition_model_name": "PP-OCRv6_small_rec"}
-
-三、语音字幕模型（ASR，放在 models\asr）
-----------------------------------------------------------------
-程序按“模型文件夹里的文件”自动判断用哪种引擎，目前支持两类：
-
-  1) Whisper（faster-whisper / CTranslate2 格式）——推荐，支持中文/日语/英语
-     判断条件：文件夹里有 model.bin（通常还有 config.json、tokenizer.json、
-     vocabulary.txt 等）。
-     可选模型（hf-mirror 上的官方转换版）：
-       Systran/faster-whisper-large-v3   （当前默认，精度最高，约 3GB）
-       Systran/faster-whisper-medium     （约 1.5GB，速度快、精度略低）
-       Systran/faster-whisper-small      （约 0.5GB）
-       Systran/faster-whisper-tiny       （最小最快）
-       Systran/faster-distil-large-v3    （英文优化，其它语言慎用）
-
-     下载示例（换成想用的仓库名和目录名即可）：
+三、语音模型（ASR）
+  1) Whisper（faster-whisper / CTranslate2 格式，推荐）
+     判断条件：模型文件夹内有 model.bin。
+     可选模型：Systran/faster-whisper-large-v3（默认，约 3GB）、medium、small、
+     tiny、distil-large-v3（英文优化）。下载示例：
 
        $env:HF_ENDPOINT = "https://hf-mirror.com"
        .\runtime_asr\python.exe -m huggingface_hub.cli.hf download `
            Systran/faster-whisper-medium `
            --local-dir .\models\asr\faster-whisper-medium
 
-     下载完点【刷新模型】，下拉框里会出现 faster-whisper-medium。
-     注意：不要下载 openai/whisper-large-v3 这种原始 PyTorch 版（只有
-     model.safetensors），本程序不会把它当 Whisper 使用。
+     下载后点【刷新模型】即可使用。注意：openai/whisper-large-v3 原始 PyTorch 版
+     （只有 model.safetensors）不能按 Whisper 使用。
+     所有 faster-whisper 模型都会启用词级时间戳，并由通用静音裁剪兜底
+     （优先 Silero VAD 抗背景音乐/噪声，失败时回退能量检测）。
 
-  2) Parakeet（transformers 的 Parakeet TDT 模型）
-     判断条件：文件夹里有 config.json（model_type 含 parakeet），且模型文件是
-     model.safetensors。
-     当前内置：nvidia/parakeet-tdt-0.6b-v3（约 2.4GB）。
-     下载其它同架构 Parakeet：
+  2) Parakeet（transformers Parakeet TDT）
+     判断条件：config.json 中 model_type/architectures 含 parakeet，且有
+     model.safetensors。当前内置：nvidia/parakeet-tdt-0.6b-v3（约 2.4GB）。
+     仅支持英文等 25 种欧洲语言，不支持中文/日语。
+     其它语言请用 faster-whisper-large-v3；显式选中文/日语+Parakeet 会报错提示。
 
-       $env:HF_ENDPOINT = "https://hf-mirror.com"
-       .\runtime_asr\python.exe -m huggingface_hub.cli.hf download `
-           nvidia/parakeet-tdt-0.6b-v3 `
-           --local-dir .\models\asr\parakeet-tdt-0.6b-v3
+  3) 其它 ASR 架构（SenseVoice、FunASR、NeMo 等）
+     目前 worker_asr.py 只实现 Whisper 与 Parakeet 两条推理路径；其它架构需在
+     worker_asr.py 增加引擎分支后才能放入 models\asr 自动使用。
+     新分支必须输出词/字级或准确的结束时间；写出字幕前程序还会用 Silero VAD/音频能量
+     自动裁掉末尾明显静音（通用兜底），避免任何新模型把字幕拖到下一句。
 
-     语言限制：Parakeet 仅支持英文等欧洲语言，不支持中文/日语。
-       界面“默认语言”选“默认语言/英语”可以正常识别；
-       显式选“中文”或“日语”时会直接报错，请改用 faster-whisper-large-v3。
-     速度说明：当前内置 runtime_asr 里的 torch 是 CPU 版，Parakeet 会使用 CPU
-     运行（能跑完，速度比 Whisper GPU 慢）；Whisper 走 faster-whisper + CUDA。
+四、模型与语言选项（config.ini）
+  · [language_names]：语言代码 = 下拉框显示名（如 fr = 法语）
+  · [model_languages]：模型文件夹名（支持 * ? 通配）= 逗号分隔语言代码
+    匹配顺序：精确名 -> 通配符 -> * 兜底；auto 始终为“默认语言”。
+  · [model_descriptions]：模型文件夹名（支持 * ? 通配）= 悬浮在下拉框/选项上显示的说明；
+    用 \n 换行，例如：
+      my_ocr = 我的画面模型｜GPU 加速\n支持中/英\n可在 ini 中修改本说明
+  · 模型排序：GPU 加速模型优先且为默认选择（PP-OCRv6_medium / faster-whisper-large-v3）；
+    CPU 模型（PP-OCRv6-Manga / Parakeet）排在其后。
+  · 修改保存 config.ini 后点【刷新模型】重新加载，无需重启；
+    当前选中的语言若不被新模型支持，会自动回退到“默认语言”。
 
-  3) 其它类型？
-     目前 worker_asr.py 只实现上面两种推理路径：faster-whisper（model.bin）
-     和 transformers Parakeet TDT（config.json + model.safetensors）。
-     SenseVoice、FunASR、原始 Whisper transformers 等还不能直接放进来自动识别，
-     需要改 worker_asr.py 增加引擎分支；改好后同样按目录规则放模型即可。
-
-四、目录结构示例
-----------------------------------------------------------------
-  zimu\（或打包后的 SubtitleStudio\)\
-    subtitle_studio.py 或 SubtitleStudio.exe
-    models\
-      ocr\
-        PP-OCRv6_medium\
-          det\  inference.json / inference.pdiparams / inference.yml
-          rec\  inference.json / inference.pdiparams / inference.yml
-        PP-OCRv6_small\   ← 新加的模型（可选）
-          det\ ...
-          rec\ ...
-      asr\
-        faster-whisper-large-v3\
-          model.bin / config.json / tokenizer.json / vocabulary.txt ...
-        parakeet-tdt-0.6b-v3\
-          config.json / model.safetensors / tokenizer* / processor_config.json ...
-        faster-whisper-medium\   ← 新加的模型（可选）
-          model.bin / ...
-    runtime_ocr\ runtime_ocr129\ runtime_asr\   （识别运行时，自带 Python）
-    bin\ffmpeg.exe bin\ffprobe.exe
-    tools\ config.ini 使用说明.txt 模型使用手册.txt
-
-五、迁移/离线使用
-----------------------------------------------------------------
-  · 整个 zimu 文件夹（含 runtime_*、bin、models、tools）可直接复制到另一台
-    电脑继续开发或运行，无需重新安装 Python / CUDA / ffmpeg。
-  · 下载新模型后，只要把对应的模型文件夹一起复制过去即可，无需改配置。
-  · 模型较大时建议先在一台机器下载好，再拷贝模型文件夹（或者整包拷贝 zimu）。
-  · 程序运行 OCR 时会在 models\ocr 根目录自动生成 func_ret、locks、temp 等
-    缓存目录，属于正常现象，不会出现在下拉框里，关闭程序后可删除。
-  · 模型占用空间大且不在 C 盘时，可用目录链接（管理员 cmd）：
-      mklink /J "zimu\models\asr\faster-whisper-medium" "D:\Models\faster-whisper-medium"
-
-六、按模型配置语言选项（config.ini）
-----------------------------------------------------------------
-  config.ini 末尾有两段与“默认语言”下拉框相关：
-    [language_names]    语言代码 = 下拉框显示名称（不写则直接显示代码）
-    [model_languages]   模型文件夹名（支持 * ? 通配）= 逗号分隔的语言代码列表
-
-  · auto 表示“默认语言”（自动检测），始终固定显示在第一位。
-  · 模型匹配顺序：先精确匹配文件夹名，再按通配符匹配，最后用 * 兜底；不区分大小写。
-    内置通配规则：PP-OCRv6_*、faster-whisper-*、parakeet-* 分别复用对应系列的语言列表。
-  · 例：新增模型 faster-whisper-medium 会自动套用 faster-whisper-* 的全部语言；
-    若只想开放中文/英文/日文，可在 [model_languages] 增加精确一行：
-      faster-whisper-medium = auto,zh,en,ja
-  · 例：给自定义 OCR 模型开放法语和德语：
-      my_ocr_model = auto,zh,en,fr,de
-  · 例：想把法语显示名改成“法文”，在 [language_names] 写：
-      fr = 法文
-  · 修改并保存 config.ini 后，在界面点【刷新模型】即可重新载入语言列表，无需重启。
-    如果当前选中的语言不被新模型支持，会自动回退到“默认语言”。
-
-七、常见问题
-----------------------------------------------------------------
-  Q：模型放好了，下拉框里没有？
-  A：① 确认放对目录：画面模型放 models\ocr，语音模型放 models\asr；
-     ② 画面模型必须是 <模型名>\det\ 与 <模型名>\rec\ 两层，且 det/rec 里都有
-        inference.json、inference.pdiparams、inference.yml；
-     ③ 语音模型要有 model.bin（Whisper）或 config.json + model.safetensors
-        （Parakeet）；
-     ④ 放好后点【刷新模型】；仍不行重启程序再看状态栏提示。
-
+五、常见问题
+  Q：模型放好了但下拉框没有？
+  A：检查目录层级：OCR 需 <模型名>\det\ + rec\ 且含 inference.*；ASR 需 model.bin
+     或 config.json + model.safetensors。放好后点【刷新模型】或重启。
   Q：为什么没有 PP-OCRv6_large / server？
-  A：官方 PP-OCRv6 只有 tiny / small / medium 三档，medium 就是最高质量档，
-     且精度高于上一代 PP-OCRv5_server。现在的 PP-OCRv6_medium 已是最优。
-
-  Q：报“Parakeet 模型不支持中文/日语”？
-  A：Parakeet 只支持英文等欧洲语言。把“模型”切回 faster-whisper-large-v3，
-     或把“默认语言”改为“默认语言/英语”。
-
-  Q：语音模型加载失败 / 显存不足？
-  A：换 small / medium 等更小模型，关闭其他占用显卡的程序。faster-whisper
-     加载失败时会自动尝试 int8 或 CPU，识别变慢但一般能跑完。
-
-  Q：画面识别很慢或显存不够？
-  A：PP-OCRv6_medium 是最高精度档；想快可下载 PP-OCRv6_small 或 tiny 对比。
-     也可以在 config.ini 的 [hardsub_ocr] 调整 max_width / sample_interval。
-
-  Q：模型目录可以改到别处吗？
-  A：界面固定扫描程序目录下的 models\ocr 与 models\asr。想放到别的盘，
-     复制进去或用 mklink /J 做目录链接最省事。
-
-  Q：怎么恢复默认模型选择？
-  A：在界面下拉框重新选一次（会自动记住）；或关闭程序后删除
-     app_config.json 里的 ocr_model / asr_model 两项。
+  A：官方最高档就是 medium。想换速度可下载 small / tiny；艺术字/竖排选 PP-OCRv6-Manga。
+  Q：整帧扫描误识别了招牌/海报？
+  A：程序已过滤整段静止文字、角标和低置信文字；仍误检时调高 min_confidence，
+     或把 scan_scope 改为 bottom 只识别底部字幕带。
+  Q：Parakeet 报不支持中文/日语？
+  A：切换 faster-whisper-large-v3，或把默认语言改为“默认语言/英语”。
+  Q：模型加载失败 / 显存不足？
+  A：关闭其它占显存的程序；Whisper 会自动尝试 int8 或 CPU。
+  Q：迁移到别的电脑？
+  A：复制整个 zimu（或 SubtitleStudio）目录即可，包含运行时、模型、ffmpeg；
+     新模型也一并放进 models\ocr 或 models\asr 即可。
+  Q：OCR 运行后 models\ocr 下出现 func_ret、locks、temp？
+  A：Paddle 的缓存目录，属正常现象，不会出现在下拉框，可关闭程序后删除。

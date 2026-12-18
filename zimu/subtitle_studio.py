@@ -31,7 +31,7 @@ VIDEO_EXTENSIONS = {
 }
 SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup", ".smi"}
 # 输出字幕格式（界面下拉框，默认 srt）
-SUBTITLE_FORMATS = ("srt", "ass", "ssa", "vtt", "sub", "idx")
+SUBTITLE_FORMATS = ("ass", "srt", "ssa", "vtt", "sub", "idx")
 # 兼容旧版 app_config.json 里保存的中文语言名
 LEGACY_LANGUAGE_LABELS = {
     "默认语言": "auto", "自动": "auto", "自动检测": "auto",
@@ -59,6 +59,21 @@ def app_dir() -> Path:
 APP_DIR = app_dir()
 CONFIG_PATH = APP_DIR / "app_config.json"
 CONFIG_INI_PATH = APP_DIR / "config.ini"
+
+
+DEFAULT_MODEL_NAMES = {"ocr": "PP-OCRv6_medium", "asr": "faster-whisper-large-v3"}
+
+
+def _model_priority(kind: str, name: str, path: Path) -> tuple[int, str]:
+    """GPU 加速模型优先：默认模型排第一，其次其它 GPU 模型，最后 CPU/ONNX 模型。"""
+    if name == DEFAULT_MODEL_NAMES.get(kind):
+        return 0, name.casefold()
+    if kind == "ocr":
+        is_onnx_manga = (path / "det" / "manga_det.onnx").is_file() or (
+            path / "rec" / "manga_rec.onnx").is_file()
+        return (2 if is_onnx_manga else 1), name.casefold()
+    is_whisper_gpu = (path / "model.bin").is_file()
+    return (1 if is_whisper_gpu else 2), name.casefold()
 
 
 def discover_models(kind: str) -> list[tuple[str, Path]]:
@@ -93,6 +108,7 @@ def discover_models(kind: str) -> list[tuple[str, Path]]:
                 for child in sorted(root.iterdir()):
                     if (child / "model.bin").is_file():
                         add(child.name, child)
+    found.sort(key=lambda item: _model_priority(kind, item[0], item[1]))
     return found
 
 
@@ -189,6 +205,131 @@ def build_language_options(codes: list[str], names: dict[str, str]) -> tuple[lis
         labels.append(label)
         mapping[label] = code
     return labels, mapping
+
+
+def load_model_descriptions() -> list[tuple[str, str]]:
+    """读取 config.ini 的 [model_descriptions]（键为模型名，支持 * ? 通配）。"""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        if CONFIG_INI_PATH.is_file():
+            parser.read(CONFIG_INI_PATH, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeError):
+        return []
+    rules: list[tuple[str, str]] = []
+    if parser.has_section("model_descriptions"):
+        for key, value in parser.items("model_descriptions"):
+            pattern = key.strip().casefold()
+            description = value.strip().replace("\\n", "\n")
+            if pattern and description:
+                rules.append((pattern, description))
+    return rules
+
+
+def resolve_model_description(kind: str, model_name: str,
+                              rules: list[tuple[str, str]]) -> str:
+    """按模型名匹配 config.ini [model_descriptions]；精确 > 通配 > * 兜底。"""
+    name = (model_name or "").strip().casefold()
+    if name:
+        for pattern, description in rules:
+            if pattern == name:
+                return description
+        for pattern, description in rules:
+            if pattern != "*" and fnmatch.fnmatchcase(name, pattern):
+                return description
+    for pattern, description in rules:
+        if pattern == "*":
+            return description
+    if kind == "ocr":
+        return ("请在 config.ini 的 [model_languages] 配置支持语言，"
+                "在 [model_descriptions] 配置本说明；模型放入 models\\ocr。")
+    return ("请在 config.ini 的 [model_languages] 配置支持语言，"
+            "在 [model_descriptions] 配置本说明；模型放入 models\\asr。")
+
+
+class HoverTooltip:
+    """轻量悬浮提示框，不抢焦点、不遮挡鼠标。"""
+
+    def __init__(self, master: tk.Misc, delay_ms: int = 0):
+        self.master = master
+        self.delay_ms = delay_ms
+        self._after_id = None
+        self.window: tk.Toplevel | None = None
+        self.label: tk.Label | None = None
+        self._pending_text = ""
+
+    def _ensure_window(self) -> None:
+        if self.window is not None:
+            return
+        self.window = tk.Toplevel(self.master)
+        self.window.withdraw()
+        self.window.overrideredirect(True)
+        try:
+            self.window.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.label = tk.Label(
+            self.window, text="", justify="left", anchor="w",
+            bg="#fffbe6", fg="#222222", relief="solid", borderwidth=1,
+            font=("Microsoft YaHei UI", 9), padx=8, pady=6, wraplength=430)
+
+    def show(self, text: str, x: int | None = None, y: int | None = None) -> None:
+        text = (text or "").strip()
+        if not text:
+            self.hide()
+            return
+        self._pending_text = text
+        if self.delay_ms > 0:
+            self.cancel()
+            self._after_id = self.master.after(
+                self.delay_ms, lambda: self._show_now(x, y))
+        else:
+            self._show_now(x, y)
+
+    def _show_now(self, x: int | None, y: int | None) -> None:
+        self._after_id = None
+        if not self._pending_text:
+            return
+        self._ensure_window()
+        if self.window is None or self.label is None:
+            return
+        self.label.configure(text=self._pending_text)
+        self.window.update_idletasks()
+        width = self.window.winfo_reqwidth()
+        height = self.window.winfo_reqheight()
+        screen_w = self.window.winfo_screenwidth()
+        screen_h = self.window.winfo_screenheight()
+        pointer_x = x if x is not None else self.master.winfo_pointerx()
+        pointer_y = y if y is not None else self.master.winfo_pointery()
+        pos_x = pointer_x + 18
+        pos_y = pointer_y + 20
+        if pos_x + width > screen_w - 8:
+            pos_x = max(8, screen_w - width - 8)
+        if pos_y + height > screen_h - 8:
+            pos_y = max(8, pointer_y - height - 12)
+        self.window.geometry(f"+{int(pos_x)}+{int(pos_y)}")
+        self.window.deiconify()
+        try:
+            self.window.lift()
+        except tk.TclError:
+            pass
+
+    def cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.master.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def hide(self) -> None:
+        self.cancel()
+        self._pending_text = ""
+        if self.window is not None:
+            try:
+                self.window.withdraw()
+            except tk.TclError:
+                pass
 
 
 def hide_console_flag() -> int:
@@ -597,8 +738,8 @@ class RecognizeTab(ttk.Frame):
         self.bundled_ffmpeg = (APP_DIR / "bin" / "ffmpeg.exe").is_file()
         if self.bundled_ffmpeg:
             self.ffmpeg_var.set(str(APP_DIR / "bin" / "ffmpeg.exe"))
-        saved_format = str(app.settings.get(f"{kind}_format", "srt") or "srt").lower()
-        self.format_var = tk.StringVar(value=saved_format if saved_format in SUBTITLE_FORMATS else "srt")
+        saved_format = str(app.settings.get(f"{kind}_format", "ass") or "ass").lower()
+        self.format_var = tk.StringVar(value=saved_format if saved_format in SUBTITLE_FORMATS else "ass")
         # 模型下拉框：扫描 models/ocr 或 models/asr 下的模型文件夹
         self.models = discover_models(kind)
         model_names = [name for name, _path in self.models]
@@ -607,6 +748,8 @@ class RecognizeTab(ttk.Frame):
                                       else (model_names[0] if model_names else ""))
         # 默认语言：按当前模型从 config.ini 的 [model_languages] 读取支持的语言
         self._language_names, self._model_language_rules = load_language_config()
+        self._model_descriptions = load_model_descriptions()
+        self._model_listbox_path = ""
         self._language_labels: dict[str, str] = {}
         self._language_values: list[str] = []
         self.language_var = tk.StringVar(value="默认语言")
@@ -614,7 +757,7 @@ class RecognizeTab(ttk.Frame):
             normalize_language_setting(app.settings.get(f"{kind}_language", "auto")))
         # 后台线程不能直接读 Tk 变量，开始处理时在主线程快照到这些普通字段
         self.run_language = "auto"
-        self.run_format = "srt"
+        self.run_format = "ass"
         self.run_model = ""
         self.run_ffmpeg = ""
         self.page_var = tk.StringVar()
@@ -689,6 +832,8 @@ class RecognizeTab(ttk.Frame):
                                         width=24, values=model_names)
         self.model_combo.grid(row=model_row, column=1, columnspan=2, sticky="w", pady=(2, 2))
         self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
+        self._model_tip = HoverTooltip(self, delay_ms=100)
+        self._bind_model_tooltips()
         if not model_names:
             self.model_combo.state(["disabled"])
             self.model_var.set("未找到模型文件夹")
@@ -943,6 +1088,7 @@ class RecognizeTab(ttk.Frame):
         if self.runner.running or self.runner.paused:
             self.status_var.set("任务进行中，请先终止处理再刷新模型")
             return
+        self._hide_model_tip()
         current = self.model_var.get()
         self.models = discover_models(self.kind)
         names = [name for name, _path in self.models]
@@ -1027,12 +1173,72 @@ class RecognizeTab(ttk.Frame):
     def refresh_language_options(self, reload_config: bool = False) -> None:
         if reload_config:
             self._language_names, self._model_language_rules = load_language_config()
+            self._model_descriptions = load_model_descriptions()
         self._apply_language_options(self.language_code())
+
+    # ---------- 模型下拉框悬浮说明 ----------
+    def _bind_model_tooltips(self) -> None:
+        self.model_combo.bind("<Enter>", self._on_model_combo_hover, add="+")
+        self.model_combo.bind("<Motion>", self._on_model_combo_hover, add="+")
+        self.model_combo.bind("<Leave>", self._hide_model_tip, add="+")
+        self.model_combo.bind("<ButtonPress-1>", self._hide_model_tip, add="+")
+        try:
+            popdown = self.model_combo.tk.call("ttk::combobox::PopdownWindow", self.model_combo)
+            self._model_listbox_path = f"{popdown}.f.l"
+            self.model_combo.tk.call("bind", self._model_listbox_path, "<Motion>",
+                                     self.register(self._on_model_option_hover))
+            self.model_combo.tk.call("bind", self._model_listbox_path, "<Leave>",
+                                     self.register(self._hide_model_tip))
+            self.model_combo.tk.call("bind", self._model_listbox_path, "<ButtonRelease-1>",
+                                     self.register(self._hide_model_tip))
+        except tk.TclError:
+            self._model_listbox_path = ""
+
+    def _model_tooltip_text(self, name: str) -> str:
+        description = resolve_model_description(self.kind, name, self._model_descriptions)
+        return f"{name}\n{description}"
+
+    def _on_model_combo_hover(self, _event=None) -> None:
+        if not getattr(self, "models", None):
+            return
+        if self._model_listbox_path:
+            try:
+                if int(self.model_combo.tk.call("winfo", "ismapped", self._model_listbox_path)):
+                    return  # 下拉列表展开时，由列表选项的悬浮事件显示对应说明
+            except tk.TclError:
+                pass
+        name = self.model_var.get()
+        if name and any(name == item for item, _path in self.models):
+            self._model_tip.show(self._model_tooltip_text(name))
+
+    def _on_model_option_hover(self) -> None:
+        try:
+            if not self._model_listbox_path or not int(
+                    self.model_combo.tk.call("winfo", "ismapped", self._model_listbox_path)):
+                return
+            root_y = int(self.model_combo.tk.call("winfo", "rooty", self._model_listbox_path))
+            index = int(self.model_combo.tk.call(
+                self._model_listbox_path, "nearest", self.winfo_pointery() - root_y))
+            values = self.model_combo.cget("values")
+            if isinstance(values, str):
+                values = self.model_combo.tk.splitlist(values)
+            if 0 <= index < len(values):
+                self._model_tip.show(self._model_tooltip_text(str(values[index])))
+            else:
+                self._model_tip.hide()
+        except tk.TclError:
+            pass
+
+    def _hide_model_tip(self, _event=None) -> None:
+        tip = getattr(self, "_model_tip", None)
+        if tip is not None:
+            tip.hide()
 
     def _on_language_selected(self, _event=None) -> None:
         self.app.settings.set(f"{self.kind}_language", self.language_code())
 
     def _on_model_selected(self, _event=None) -> None:
+        self._hide_model_tip()
         self.app.settings.set(f"{self.kind}_model", self.model_var.get())
         self.refresh_language_options()
         self.app.settings.set(f"{self.kind}_language", self.language_code())
@@ -1353,7 +1559,7 @@ class RecognizeTab(ttk.Frame):
         if not self.validate_ffmpeg():
             return
         self.run_language = self.language_code()
-        self.run_format = self.format_var.get() or "srt"
+        self.run_format = self.format_var.get() or "ass"
         selected_model = self.model_path()
         self.run_model = str(selected_model or "")
         if self.kind == "ocr":
