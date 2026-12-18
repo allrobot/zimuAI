@@ -2,6 +2,7 @@
 """识别视频画面下方的硬字幕，输出 SRT 与诊断 JSON。"""
 from __future__ import annotations
 
+import bisect
 import configparser
 import difflib
 import hashlib
@@ -25,7 +26,7 @@ from tools.subtitle_tools import (SubtitleSegment, check_ffmpeg, detect_fps, gen
 from tools.subtitle_filter import clean_segments, load_filter_config
 
 
-ALGORITHM_VERSION = 19
+ALGORITHM_VERSION = 20
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}
 LANGUAGE_ALIASES = {
     "0": "auto", "默认": "auto", "默认语言": "auto", "自动": "auto", "智能": "auto", "auto": "auto",
@@ -642,7 +643,8 @@ def _choose_text(observations: list[Observation]) -> TextChoice:
     return TextChoice(selected["texts"][representative_index], confidence, support, needs_review, diagnostics)
 
 
-def _build_segments(observations: list[Observation], video_end: float) -> list[WorkSegment]:
+def _build_segments(observations: list[Observation], video_end: float,
+                    sample_times: Optional[list[float]] = None) -> list[WorkSegment]:
     """两点确认切换；相似的稳定新文本也可独立成段。
 
     多轨字幕场景（同一帧上有 cy 分离的多轨字幕 + logo 叠加）会发出多条 Observation，
@@ -735,7 +737,15 @@ def _build_segments(observations: list[Observation], video_end: float) -> list[W
         if len(members) <= 2 and len(text_key) <= 4 and choice.confidence < 0.75:
             continue
         start_index, end_index = group[0][0], group[-1][0]
-        next_time = observations[end_index + 1].time if end_index + 1 < len(observations) else video_end
+        last_time = group[-1][1].time
+        if sample_times:
+            # 用完整采样帧时间轴找“下一帧”（包含没有字幕的空白帧），
+            # 不能用下一条观察（可能是下一条字幕），否则空白间隔会被并进当前字幕。
+            position = bisect.bisect_right(sample_times, last_time + 1e-6)
+            next_time = sample_times[position] if position < len(sample_times) else video_end
+            next_time = min(next_time, video_end)
+        else:
+            next_time = observations[end_index + 1].time if end_index + 1 < len(observations) else video_end
         segment = WorkSegment(
             observations=[obs for _, obs in group], start_index=start_index,
             end_index=end_index, choice=choice, start=group[0][1].time, end=next_time,
@@ -1169,6 +1179,7 @@ class HardSubtitleOCR:
         self._watermark_keys = watermark_keys
         self._subtitle_band = _detect_subtitle_band([lines for _, lines in per_frame])
         observations: list[Observation] = []
+        self._last_sample_times = sorted(ts for ts, _ in per_frame)
         for ts, lines in per_frame:
             observations.extend(self._build_observations(ts, lines, watermark_keys))
         frame_count_for_log = len(per_frame)
@@ -1403,7 +1414,7 @@ class HardSubtitleOCR:
             raise RuntimeError("视频没有可解码帧或有效时长")
         if progress is not None:
             progress("生成字幕分段")
-        segments = _build_segments(observations, video_end)
+        segments = _build_segments(observations, video_end, getattr(self, "_last_sample_times", None))
         print(f"  粗分段：{len(segments)} 条（跳过 refinement，仅用采样边界）")
         # 跳过逐帧 refinement——对 SOFT ratio（文字内容相似度）无影响，
         # 仅影响 timing 精度。跳过可提速 ~2x。

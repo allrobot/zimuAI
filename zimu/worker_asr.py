@@ -442,15 +442,24 @@ def main() -> int:
                         emit(event="stage", index=index, text="识别语音 0%")
                         cues = transcribe_parakeet(processor, model, model_device, audio_path, report)
                     else:
+                        # word_timestamps=True 让片段结束时间对齐最后一个词，避免用下一句起点填满静音间隔
                         segments, info = model.transcribe(str(audio_path), language=language,
-                                                          vad_filter=True, beam_size=5)
+                                                          vad_filter=True, beam_size=5,
+                                                          word_timestamps=True)
                         cues = []
                         duration = float(getattr(info, "duration", 0.0) or 0.0)
                         last_report = 0.0
                         for segment in segments:
                             text = (segment.text or "").strip()
                             if text:
-                                cues.append((float(segment.start), float(segment.end), text))
+                                start = float(segment.start)
+                                end = float(segment.end)
+                                words = getattr(segment, "words", None) or []
+                                word_ends = [float(word.end) for word in words
+                                             if getattr(word, "end", None) is not None]
+                                if word_ends:
+                                    end = min(end, max(word_ends))
+                                cues.append((start, end, text))
                             now = time.time()
                             if duration > 0 and now - last_report > 2:
                                 last_report = now
