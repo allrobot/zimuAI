@@ -57,9 +57,13 @@ def main() -> None:
         # av 固定 16.1.0：faster-whisper 1.2.1 调用了 av 17+ 已移除的 metadata_errors 参数
         # huggingface_hub 先装 1.15.0，随后安装 transformers 会自动升级（实测 2.7.0 下本地模型识别正常）
         run([asr_python, "-m", "pip", "install", "--no-warn-script-location",
-             "faster-whisper==1.2.1", "av==16.1.0", "huggingface_hub==1.15.0", "-i", PYPI])
+             "faster-whisper==1.2.1", "av==16.1.0", "huggingface_hub==1.15.0",
+             "ten-vad==1.0.6.10", "-i", PYPI])
         run([asr_python, "-m", "pip", "install", "--no-warn-script-location",
              "nvidia-cublas-cu12==12.6.4.1", "nvidia-cudnn-cu12==9.5.1.17", "-i", PYPI])
+    if subprocess.run([asr_python, "-c", "import ten_vad"], capture_output=True).returncode != 0:
+        run([asr_python, "-m", "pip", "install", "--no-warn-script-location",
+             "ten-vad==1.0.6.10", "-i", PYPI])
     if subprocess.run([asr_python, "-c", "import torch, transformers"], capture_output=True).returncode != 0:
         # Parakeet 语音模型（nvidia/parakeet-tdt-0.6b-v3 等）依赖 transformers + torch；
         # PyPI 的 Windows torch 是 CPU 版（约 121 MB 轮子），GPU 机器也能跑，只是比 CUDA 版慢

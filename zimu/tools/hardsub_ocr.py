@@ -26,7 +26,7 @@ from tools.subtitle_tools import (SubtitleSegment, check_ffmpeg, detect_fps, gen
 from tools.subtitle_filter import clean_segments, load_filter_config
 
 
-ALGORITHM_VERSION = 22
+ALGORITHM_VERSION = 23
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}
 LANGUAGE_ALIASES = {
     "0": "auto", "默认": "auto", "默认语言": "auto", "自动": "auto", "智能": "auto", "auto": "auto",
@@ -160,7 +160,7 @@ class OCRConfig:
     scan_scope: str = "full"
     bottom_ratio: float = 0.4
     min_confidence: float = 0.38
-    sample_interval: float = 0.3
+    sample_interval: float = 0.25
     ocr_batch_size: int = 16
     max_width: int = 1280
     save_review_images: bool = True
@@ -186,6 +186,10 @@ class OCRLine:
     @property
     def height(self) -> float:
         return max(0.001, self.box[3] - self.box[1])
+
+    @property
+    def width(self) -> float:
+        return max(0.001, self.box[2] - self.box[0])
 
 
 @dataclass
@@ -457,13 +461,30 @@ def _resolve_srt_path(video_path: Path) -> Path:
 
 
 def _is_corner_line(line: OCRLine) -> bool:
-    """单行是否紧贴画面左右下角（台标/水印角标）。"""
+    """单行是否紧贴画面左右角的台标/水印角标。
+
+    必须同时是“小字”：竖排字幕往往又高又窄并贴近右侧边缘（如竖屏视频的右侧竖排对白），
+    不能仅凭 x 坐标靠边就当成角标删掉。
+    """
     box = line.box
     center_x = (box[0] + box[2]) / 2
     line_width = box[2] - box[0]
-    right_corner = box[2] > 0.94 and center_x > 0.76 and line_width < 0.50
-    left_corner = box[0] < 0.06 and center_x < 0.24 and line_width < 0.50
+    line_height = box[3] - box[1]
+    if line_height > 0.14 or line_width >= 0.50:
+        return False
+    right_corner = box[2] > 0.94 and center_x > 0.76
+    left_corner = box[0] < 0.06 and center_x < 0.24
     return right_corner or left_corner
+
+
+def _is_corner_box(box: tuple[float, float, float, float]) -> bool:
+    """按外接框判断整组文字是否是紧贴左右角的小字角标（竖排长句不算）。"""
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    if height > 0.14 or width >= 0.50:
+        return False
+    center_x = (left + right) / 2
+    return (right > 0.94 and center_x > 0.76) or (left < 0.06 and center_x < 0.24)
 
 
 def _watermark_key(line: OCRLine) -> tuple:
@@ -477,10 +498,11 @@ def _is_side_region(line: OCRLine) -> bool:
     return center_x < 0.30 or center_x > 0.70
 
 
-def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence: float = 0.20) -> set:
-    """识别在大量采样帧中持续出现在侧边区域的文本（台标/水印），返回需抑制的键集合。
+def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence: float = 0.90) -> set:
+    """识别几乎整段视频持续出现在侧边区域的文本（台标/水印），返回需抑制的键集合。
 
-    真实字幕通常水平居中且会随时间切换，因此「侧边 + 高持续性」几乎只对应水印。
+    注意不能把阈值设得太低：动态漫画的气泡、左右侧字幕也会在侧边停留数秒，
+    只有近似全程（>=85%）不变的同位置文字才按台标/水印抑制。
     """
     total = max(1, len(per_frame_lines))
     presence: dict[tuple, int] = {}
@@ -489,6 +511,9 @@ def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence
         for line in lines:
             if not _is_side_region(line) or len(_normalize_text(line.text)) < 2:
                 continue
+            # 只有侧边小字才可能是台标/水印；竖排字幕、大字对话气泡一律不参与
+            if line.height > 0.10 or line.width > 0.45:
+                continue
             seen.add(_watermark_key(line))
         for key in seen:
             presence[key] = presence.get(key, 0) + 1
@@ -496,8 +521,12 @@ def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence
 
 
 def _detect_static_overlay_keys(per_frame_lines: list[list[OCRLine]],
-                                min_persistence: float = 0.75, min_frames: int = 8) -> set:
-    """识别整段视频几乎一直停在同一位置的文字（台标/固定招牌/水印），任何区域都抑制。"""
+                                min_persistence: float = 0.90, min_frames: int = 20) -> set:
+    """识别整段视频几乎一直停在同一位置的文字（台标/固定招牌/水印），任何区域都抑制。
+
+    动态漫画气泡通常只停留几秒，连续 20 帧以上（约 6 秒）且 >=85% 采样帧都在同一位置
+    才视为静态覆盖层，避免误删短片段中的正常气泡/字幕。
+    """
     total = len(per_frame_lines)
     if total < min_frames:
         return set()
@@ -506,6 +535,9 @@ def _detect_static_overlay_keys(per_frame_lines: list[list[OCRLine]],
         seen: set[tuple] = set()
         for line in lines:
             if len(_normalize_text(line.text)) < 2:
+                continue
+            # 只抑制“小而静止”的台标/固定文字，大字号/竖排字幕气泡自动放行
+            if line.height > 0.14 or line.width > 0.60:
                 continue
             seen.add(_watermark_key(line))
         for key in seen:
@@ -603,6 +635,36 @@ def _text_similarity(first: str, second: str) -> float:
     return difflib.SequenceMatcher(None, first, second, autojunk=False).ratio()
 
 
+def _key_contained(short_key: str, long_key: str) -> bool:
+    """识别截断/多识别一行造成的包含关系（不把短巧合作误匹配）。"""
+    if len(short_key) < 4:
+        return False
+    if short_key in long_key:
+        return True
+    if len(short_key) < 8:
+        return False
+    matcher = difflib.SequenceMatcher(None, short_key, long_key, autojunk=False)
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return matched / len(short_key) >= 0.82
+
+
+def _line_set_overlap(first_text: str, second_text: str) -> float:
+    """多列/多行字幕：比较行集合的覆盖率，避免列顺序或漏识一列导致换轨。"""
+    first_lines = [_normalize_text(part) for part in str(first_text).split("\n")]
+    second_lines = [_normalize_text(part) for part in str(second_text).split("\n")]
+    first_lines = [line for line in first_lines if line]
+    second_lines = [line for line in second_lines if line]
+    if not first_lines or not second_lines:
+        return 0.0
+    shorter, longer = (first_lines, second_lines) if len(first_lines) <= len(second_lines) else (second_lines, first_lines)
+    matched = 0
+    for line in shorter:
+        if any(line == other or _text_similarity(line, other) >= 0.72
+               or _key_contained(line, other) for other in longer):
+            matched += 1
+    return matched / len(shorter)
+
+
 def _observations_match(first: Observation, second: Observation) -> bool:
     if not first.key or not second.key:
         return first.key == second.key
@@ -611,7 +673,11 @@ def _observations_match(first: Observation, second: Observation) -> bool:
     shortest = min(len(first.key), len(second.key))
     if shortest <= 4 or not _position_matches(first, second):
         return False
-    threshold = 0.88 if shortest < 12 else 0.80
+    if _key_contained(first.key, second.key) or _key_contained(second.key, first.key):
+        return True
+    if ("\n" in first.text or "\n" in second.text) and _line_set_overlap(first.text, second.text) >= 0.6:
+        return True
+    threshold = 0.86 if shortest < 12 else 0.76
     return _text_similarity(first.key, second.key) >= threshold
 
 
@@ -652,9 +718,22 @@ def _choose_text(observations: list[Observation]) -> TextChoice:
         ):
             best_key, best_score = candidate, score
     selected = variants[best_key]
+    # 同一识别结果的不同写法（如是否带「」、是否保留竖排换行）：置信度接近时
+    # 优先保留换行/标点更完整的版本，避免丢失竖排列结构或让字号估算偏大
+    peak_score = max(selected["scores"])
+    max_breaks = max(text.count("\n") for text in selected["texts"])
+    if max_breaks > 0:
+        # 同一归一化文本只要有一帧识别出多列/多行换行，就保留分行结构
+        candidates = [index for index, text in enumerate(selected["texts"])
+                      if text.count("\n") == max_breaks]
+    else:
+        candidates = [
+            index for index, score in enumerate(selected["scores"]) if score >= peak_score - 0.05]
     representative_index = max(
-        range(len(selected["texts"])),
-        key=lambda index: (selected["scores"][index], len(selected["texts"][index])),
+        candidates,
+        key=lambda index: (selected["texts"][index].count("\n"),
+                           len(selected["texts"][index]),
+                           selected["scores"][index]),
     )
     support = selected["weight"] / max(total_weight, 1e-6)
     confidence = sum(selected["scores"]) / len(selected["scores"])
@@ -694,134 +773,179 @@ def _compute_segment_box(observations: list[Observation], text: str) -> Optional
                 per_target[best_index].append(line.box)
     boxes: list[tuple[float, float, float, float]] = []
     for collected in per_target:
-        if not collected:
-            continue
-        boxes.append(tuple(sorted(item[axis] for item in collected)[len(collected) // 2]
-                           for axis in range(4)))
-    if not boxes:
-        fallback = [obs.box for obs in observations if obs.box is not None]
-        if not fallback:
-            return None
+        if collected:
+            boxes.append(tuple(sorted(item[axis] for item in collected)[len(collected) // 2]
+                               for axis in range(4)))
+    if boxes and len(boxes) == len(targets):
         return (
-            min(box[0] for box in fallback), min(box[1] for box in fallback),
-            max(box[2] for box in fallback), max(box[3] for box in fallback),
+            min(box[0] for box in boxes), min(box[1] for box in boxes),
+            max(box[2] for box in boxes), max(box[3] for box in boxes),
         )
-    return (
-        min(box[0] for box in boxes), min(box[1] for box in boxes),
-        max(box[2] for box in boxes), max(box[3] for box in boxes),
-    )
+    # 有列/行没匹配到（例如个别帧漏识一列或文字差异较大）时，改用整块观测框的中位数，
+    # 绝不能只拿部分列拼出错误宽度，否则字号和列位置都会偏。
+    fallback = [obs.box for obs in observations if obs.box is not None]
+    if not fallback:
+        return None
+    fallback = sorted(fallback, key=lambda box: (box[3] - box[1]) * (box[2] - box[0]))
+    return fallback[len(fallback) // 2]
 
 
 def _build_segments(observations: list[Observation], video_end: float,
                     sample_times: Optional[list[float]] = None) -> list[WorkSegment]:
-    """两点确认切换；相似的稳定新文本也可独立成段。
+    """多轨并发追踪：支持同一时间出现多个对话气泡/多路画面文字，各自独立成段并保留坐标。
 
-    多轨字幕场景（同一帧上有 cy 分离的多轨字幕 + logo 叠加）会发出多条 Observation，
-    不同 cy 的轨在时间上交替出现。原始 pending/active 单链在交替时永远无法积累到 2 次
-    匹配，这里用「cy bucket 各自追踪 pending + 全局 active 互斥」的方式，让每个轨道独立确认。
+    每帧可能发出多条 Observation（例如动态漫画同一画面上的多个气泡）。这里维护多条
+    并行 track，按「空间重叠 + 文本相似」一对一匹配；轨道在连续缺失超过阈值后结束。
+    每条 track 的结束时间仍取完整采样时间轴中“消失后的下一帧”，不会拖到下一句。
     """
     if not observations:
         return []
 
-    def _cy_bucket(cy: float) -> float:
-        # 0.04 粒度的 cy bucket（~10 个 bucket 覆盖字幕带 0.49–1.0），足够区分轨道。
-        return round(cy / 0.04) * 0.04
+    # 按时间戳分帧（保留原始观测顺序，同一帧可有多条 Observation）
+    frames: list[tuple[float, list[tuple[int, Observation]]]] = []
+    for obs_index, obs in enumerate(observations):
+        if frames and abs(obs.time - frames[-1][0]) <= 1e-6:
+            frames[-1][1].append((obs_index, obs))
+        else:
+            frames.append((obs.time, [(obs_index, obs)]))
 
-    # bucket_id -> pending list[(index, obs)]
-    pending_by_bucket: dict[float, list[tuple[int, Observation]]] = {}
-    active_bucket: Optional[float] = None
-    active: list[tuple[int, Observation]] = []
-    raw_groups: list[list[tuple[int, Observation]]] = []
+    if sample_times and len(sample_times) >= 2:
+        diffs = sorted(b - a for a, b in zip(sample_times, sample_times[1:]) if b > a)
+        sample_interval = diffs[len(diffs) // 2] if diffs else 0.25
+    else:
+        sample_interval = 0.25
+    max_gap = max(0.7, sample_interval * 2.6)
 
-    def confirm_pending(bucket: float) -> None:
-        nonlocal active_bucket, active
-        p = pending_by_bucket.pop(bucket, None)
-        if not p:
-            return
-        # 先结束当前 active（若有）
-        if active and active_bucket != bucket:
-            if active and any(obs.text.strip() for _, obs in active):
-                raw_groups.append(list(active))
-            active = []
-        active = p
-        active_bucket = bucket
+    def _distance(a: Observation, b: Observation) -> float:
+        if a.box is None or b.box is None:
+            return 0.0
+        ax, ay = (a.box[0] + a.box[2]) / 2, (a.box[1] + a.box[3]) / 2
+        bx, by = (b.box[0] + b.box[2]) / 2, (b.box[1] + b.box[3]) / 2
+        return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
-    def finish_active() -> None:
-        nonlocal active, active_bucket
-        if active and any(obs.text.strip() for _, obs in active):
-            raw_groups.append(list(active))
-        active = []
-        active_bucket = None
+    def _match_score(track: dict, obs: Observation) -> Optional[float]:
+        last = track["last"]
+        text_similarity = _text_similarity(last.key, obs.key)
+        if _observations_match(last, obs):
+            return 2.0 + text_similarity - min(_distance(last, obs), 2.0) * 0.15
+        # 漫画分镜平移/气泡移动时位置会变：同文本高相似且附近时间无其它候选时允许接续
+        if last.key and obs.key:
+            shortest = min(len(last.key), len(obs.key))
+            threshold = 0.92 if shortest < 12 else 0.86
+            if shortest >= 4 and text_similarity >= threshold:
+                return 1.0 + text_similarity
+        return None
 
-    for index, obs in enumerate(observations):
-        bucket = _cy_bucket((obs.box[1] + obs.box[3]) / 2) if obs.box is not None else round(0.99, 2)
+    tracks: list[dict] = []
+    finished: list[dict] = []
 
-        # 1) 匹配当前 active bucket：继续追加
-        if active and active_bucket == bucket:
-            reference = active[0][1]
-            if obs.key == reference.key and _position_matches(reference, obs):
-                active.append((index, obs))
+    for frame_time, frame_observations in frames:
+        # 长时间未再出现的轨道结束
+        for track in list(tracks):
+            if frame_time - track["last_time"] > max_gap:
+                tracks.remove(track)
+                finished.append(track)
+
+        pairs: list[tuple[float, int, int]] = []
+        for obs_position, (_, obs) in enumerate(frame_observations):
+            if not obs.text.strip():
                 continue
-            if _observations_match(reference, obs):
-                active.append((index, obs))
+            for track_index, track in enumerate(tracks):
+                score = _match_score(track, obs)
+                if score is not None:
+                    pairs.append((score, obs_position, track_index))
+        pairs.sort(key=lambda item: item[0], reverse=True)
+        assigned_observation: dict[int, int] = {}
+        assigned_tracks: set[int] = set()
+        for _, obs_position, track_index in pairs:
+            if obs_position in assigned_observation or track_index in assigned_tracks:
                 continue
-            # 不匹配：结束当前 active，进入 pending 逻辑
-            finish_active()
+            assigned_observation[obs_position] = track_index
+            assigned_tracks.add(track_index)
 
-        # 2) 当前 bucket 有 pending 链？
-        if bucket in pending_by_bucket:
-            p = pending_by_bucket[bucket]
-            if _observations_match(p[-1][1], obs):
-                p.append((index, obs))
-                if len(p) >= 2:
-                    confirm_pending(bucket)
+        new_tracks: list[dict] = []
+        for obs_position, (obs_index, obs) in enumerate(frame_observations):
+            if not obs.text.strip():
                 continue
+            if obs_position in assigned_observation:
+                track = tracks[assigned_observation[obs_position]]
+                track["members"].append((obs_index, obs))
+                track["last"] = obs
+                track["last_time"] = obs.time
+            else:
+                new_tracks.append({
+                    "members": [(obs_index, obs)],
+                    "last": obs,
+                    "last_time": obs.time,
+                })
+        tracks.extend(new_tracks)
 
-        # 3) 清掉已 stale 的 bucket pending（挂空帧超过 5 步的），
-        # 但**保留其他 bucket**以支持多轨独立确认。
-        stale = [b for b, p in pending_by_bucket.items()
-                 if b != bucket and (index - p[-1][0]) > 5]
-        for b in stale:
-            del pending_by_bucket[b]
-
-        # 4) 新开当前 bucket 的 pending
-        pending_by_bucket[bucket] = [(index, obs)]
-
-    # 收尾：把各 bucket 的 pending 处理掉
-    for b, p in pending_by_bucket.items():
-        if len(p) >= 2:
-            confirm_pending(b)
-    finish_active()
+    finished.extend(tracks)
 
     segments: list[WorkSegment] = []
-    for group in raw_groups:
+    for track in finished:
+        group = track["members"]
         members = [obs for _, obs in group if obs.text.strip()]
         if not members:
             continue
         choice = _choose_text(members)
         text_key = _normalize_text(choice.text)
-        # 过滤单帧/极少帧的短噪声：真实字幕通常跨多个采样帧，单帧短文本基本是误检。
-        if len(members) == 1 and len(text_key) <= 8:
+        span = members[-1].time - members[0].time
+        centers: list[tuple[float, float]] = []
+        for obs in members:
+            box = obs.box
+            if box is not None:
+                centers.append(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
+        drift = 0.0
+        if len(centers) >= 2:
+            drift = max(
+                ((cx - centers[0][0]) ** 2 + (cy - centers[0][1]) ** 2) ** 0.5
+                for cx, cy in centers[1:])
+        # 只出现在一个采样帧上的文字视为转场/闪烁误检：真实字幕至少持续数个采样帧
+        if len(members) == 1:
             continue
         if len(members) <= 2 and len(text_key) <= 4 and choice.confidence < 0.75:
             continue
-        start_index, end_index = group[0][0], group[-1][0]
-        last_time = group[-1][1].time
+        # 稳定字幕在整段显示期间位置基本固定、文字一致；动态装饰物会被 OCR 误识成短文字，
+        # 但其检测框随时间明显移动/文字短暂，应按“运动/短暂”过滤，而不是按字符数一刀切。
+        if len(text_key) <= 1 and (len(members) < 3 or span < 0.8):
+            continue
+        if len(text_key) <= 6 and drift > 0.075:
+            continue
+        if len(members) <= 2 and span < 0.55 and len(text_key) <= 4 and choice.confidence < 0.90:
+            continue
+        first_time = members[0].time
+        last_time = members[-1].time
         if sample_times:
-            # 用完整采样帧时间轴找“下一帧”（包含没有字幕的空白帧），
-            # 不能用下一条观察（可能是下一条字幕），否则空白间隔会被并进当前字幕。
+            # 在“上一次空白采样 / 下一次空白采样”与首末出现采样之间取中点，
+            # 避免整段起止时间系统性晚一个采样间隔（默认 0.25s）。
+            first_pos = bisect.bisect_left(sample_times, first_time - 1e-6)
+            prev_time = (sample_times[first_pos - 1] if first_pos > 0
+                         else max(0.0, first_time - sample_interval))
+            start_time = max(0.0, (max(prev_time, first_time - sample_interval) + first_time) / 2)
+            # 用完整采样帧时间轴找“下一帧”（包含空白帧），避免字幕拖到下一句
             position = bisect.bisect_right(sample_times, last_time + 1e-6)
             next_time = sample_times[position] if position < len(sample_times) else video_end
             next_time = min(next_time, video_end)
+            if position >= len(sample_times):
+                end_time = video_end
+            else:
+                end_time = (last_time + min(next_time, last_time + sample_interval)) / 2
         else:
-            next_time = observations[end_index + 1].time if end_index + 1 < len(observations) else video_end
+            start_time = max(0.0, first_time - sample_interval / 2)
+            later_times = [obs.time for obs in observations if obs.time > last_time + 1e-6]
+            next_time = min(later_times) if later_times else video_end
+            end_time = (last_time + min(next_time, last_time + sample_interval)) / 2
+        if next_time <= start_time:
+            continue
         segment = WorkSegment(
-            observations=[obs for _, obs in group], start_index=start_index,
-            end_index=end_index, choice=choice, start=group[0][1].time, end=next_time,
+            observations=[obs for _, obs in group], start_index=group[0][0],
+            end_index=group[-1][0], choice=choice, start=start_time, end=end_time,
             box=_compute_segment_box(members, choice.text),
         )
-        if segment.end > segment.start:
-            segments.append(segment)
+        segments.append(segment)
+    segments.sort(key=lambda item: (item.start, item.end,
+                                    item.box[1] if item.box is not None else 0.0))
     return segments
 
 
@@ -875,6 +999,103 @@ def _split_streaming_overlay_segments(segments: list[WorkSegment]) -> list[WorkS
     return out
 
 
+def _ocr_segments_spatially_close(first, second) -> bool:
+    if first is None or second is None:
+        return True
+    first_cx, first_cy = (first[0] + first[2]) / 2, (first[1] + first[3]) / 2
+    second_cx, second_cy = (second[0] + second[2]) / 2, (second[1] + second[3]) / 2
+    return abs(first_cx - second_cx) <= 0.16 and abs(first_cy - second_cy) <= 0.28
+
+
+def _merge_overlapping_ocr_segments(segments: list[WorkSegment]) -> list[WorkSegment]:
+    """合并同一位置、内容相近但被拆成多条轨道的重叠/紧邻段。
+
+    画面 OCR 每帧对多列竖排的识别顺序、漏识一列或个别错字都会造成相似文本
+    被判为新轨道，输出成多条互相重叠的短字幕（同一句断断续续、闪烁）。
+    这里按「时间重叠或紧邻 + 空间接近 + 文本高相似/包含/行集合重合」合并，
+    并优先保留内容更完整、置信度更高的文本，保证一句字幕时间连续。
+    """
+    def preference(segment: WorkSegment) -> tuple:
+        raw_text = segment.choice.text.strip()
+        return (raw_text.count("\n"), len(_normalize_text(raw_text)), len(raw_text),
+                segment.choice.confidence * max(0.1, segment.choice.support),
+                segment.end - segment.start)
+
+    def texts_related(first: WorkSegment, second: WorkSegment) -> tuple[bool, bool]:
+        first_key = _normalize_text(first.choice.text)
+        second_key = _normalize_text(second.choice.text)
+        if not first_key or not second_key:
+            return False, False
+        shortest = min(len(first_key), len(second_key))
+        similarity = _text_similarity(first_key, second_key)
+        contained = _key_contained(first_key, second_key) or _key_contained(second_key, first_key)
+        line_overlap = _line_set_overlap(first.choice.text, second.choice.text)
+        strong = contained or line_overlap >= 0.72 or similarity >= 0.80
+        return (similarity >= 0.60 and shortest >= 3) or contained or line_overlap >= 0.55, strong
+
+    ordered = sorted(segments, key=lambda item: (item.start, item.end))
+    for _ in range(4):
+        merged: list[WorkSegment] = []
+        changed = False
+        for segment in ordered:
+            target = None
+            for previous in reversed(merged):
+                if segment.start > previous.end + 0.12:
+                    break
+                overlap = min(segment.end, previous.end) - max(segment.start, previous.start)
+                min_duration = max(0.05, min(segment.end - segment.start,
+                                              previous.end - previous.start))
+                related, strong = texts_related(previous, segment)
+                if not related:
+                    continue
+                if not _ocr_segments_spatially_close(previous.box, segment.box):
+                    continue
+                if overlap > 0:
+                    if overlap < min_duration * 0.35:
+                        continue
+                else:
+                    touching = (abs(segment.start - previous.end) <= 0.09
+                                or abs(previous.start - segment.end) <= 0.09)
+                    if not (touching and strong):
+                        continue
+                target = previous
+                break
+            if target is None:
+                merged.append(segment)
+                continue
+            winner = target if preference(target) >= preference(segment) else segment
+            loser = segment if winner is target else target
+            old_box, segment_box = target.box, segment.box
+            target.start = min(target.start, segment.start)
+            target.end = max(target.end, segment.end)
+            target.start_index = min(target.start_index, segment.start_index)
+            target.end_index = max(target.end_index, segment.end_index)
+            target.observations = sorted(
+                list({id(obs): obs for obs in (list(target.observations) + list(segment.observations))}.values()),
+                key=lambda obs: obs.time)
+            if winner.choice.text.strip():
+                variants = list(winner.choice.variants)
+                for item in loser.choice.variants:
+                    if all(item.get("text") != existing.get("text") for existing in variants):
+                        variants.append(item)
+                target.choice = TextChoice(
+                    winner.choice.text, winner.choice.confidence,
+                    winner.choice.support, winner.choice.needs_review, variants)
+            if old_box is not None and segment_box is not None:
+                target.box = (
+                    min(old_box[0], segment_box[0]), min(old_box[1], segment_box[1]),
+                    max(old_box[2], segment_box[2]), max(old_box[3], segment_box[3]))
+            elif winner.box is not None:
+                target.box = winner.box
+            elif segment_box is not None:
+                target.box = segment_box
+            changed = True
+        ordered = sorted(merged, key=lambda item: (item.start, item.end))
+        if not changed:
+            break
+    return ordered
+
+
 def _result_payload(result) -> dict:
     if isinstance(result, dict):
         return result.get("res", result)
@@ -926,8 +1147,9 @@ class HardSubtitleOCR:
                 from tools.manga_ocr import MangaOCR
                 self._manga = MangaOCR(manga_dir)
                 self.engine_kind = "manga"
-                self.device_label = "CPU (PP-OCRv6-Manga ONNX)"
-                self.device_note = "已加载 PP-OCRv6-Manga（艺术字/竖排增强，CPU ONNX 推理）"
+                self.device_label = getattr(self._manga, "device_label", "CPU (PP-OCRv6-Manga ONNX)")
+                provider_text = "GPU" if "GPU" in self.device_label else "CPU"
+                self.device_note = f"已加载 PP-OCRv6-Manga（艺术字/竖排增强，{provider_text} ONNX 推理）"
                 self._ocr_class = None
                 self._ocr_kwargs = {}
                 try:
@@ -1038,7 +1260,6 @@ class HardSubtitleOCR:
             self.device_label = "CPU"
             self._ocr_kwargs = dict(kwargs, device="cpu", enable_mkldnn=False)
             self.ocr = PaddleOCR(**self._ocr_kwargs)
-
     def _existing_model_dir(self, configured: str, model_name: str, subfolder: str = "det") -> str:
         candidates = [configured] if configured else []
         if self.config.model_dir:
@@ -1132,8 +1353,101 @@ class HardSubtitleOCR:
         # 过滤行高异常大的行（标题卡 / 大字招牌），避免其吸走远处行。
         # full 模式允许更大字号/艺术字；bottom 模式沿用 0.30 防止粘连背景字误杀字幕。
         height_limit = 0.65 if self.config.scan_scope == "full" else 0.30
-        lines = [line for line in lines
-                 if 0.012 <= line.height <= height_limit and (line.box[2] - line.box[0]) >= 0.012]
+
+        def height_ok(line: OCRLine) -> bool:
+            # 竖排字幕可能占满画面高度（实测 right.mp4 单列从 y=0.025 延伸到 0.96），
+            # 不能用 0.90 上限裁掉，否则整句高竖排字幕会被当成异常行全部漏识。
+            vertical = line.height > line.width * 1.5
+            limit = 0.995 if vertical else height_limit
+            return 0.012 <= line.height <= limit and line.width >= 0.012
+
+        lines = [line for line in lines if height_ok(line)]
+        if not lines:
+            return []
+
+        def merge_lines(items: list[OCRLine], separator: str = "") -> OCRLine:
+            ordered = sorted(items, key=lambda item: (item.box[1], item.box[0]))
+            total_chars = sum(max(1, len(item.text)) for item in ordered)
+            score = sum(item.score * max(1, len(item.text)) for item in ordered) / max(1, total_chars)
+            parts: list[str] = []
+            for item in ordered:
+                text = item.text.strip()
+                if not text:
+                    continue
+                if parts and separator:
+                    parts.append(separator)
+                elif (parts and separator == "" and parts[-1][-1:].isascii()
+                      and parts[-1][-1:].isalnum() and text[:1].isascii() and text[:1].isalnum()):
+                    # 同一横排被检测器拆成多块时，英文单词之间补一个空格，避免粘连
+                    parts.append(" ")
+                parts.append(text)
+            box = (
+                min(item.box[0] for item in ordered),
+                min(item.box[1] for item in ordered),
+                max(item.box[2] for item in ordered),
+                max(item.box[3] for item in ordered),
+            )
+            return OCRLine("".join(parts), score, box)
+
+        # 把同方向的检测框还原成原始“行/列”结构：
+        # - 竖排：先按 x 位置合并同一列的上下断裂框（检测器常把一整列切成 2 段），
+        #   列内文字按从上到下直接拼接；不同列再从右到左排序，列间用换行分隔。
+        # - 横排：先按 y 位置合并同一行的左右断裂框，行内从左到右拼接；
+        #   不同行从上到下排序，行间用换行分隔。
+        def structure_lines(group: list[OCRLine]) -> list[OCRLine]:
+            vertical = all(line.height > line.width * 1.5 for line in group)
+            if vertical:
+                columns: list[list[OCRLine]] = []
+                centers: list[tuple[float, float]] = []
+                for line in sorted(group, key=lambda item: (-(item.box[0] + item.box[2]) / 2, item.box[1])):
+                    cx = (line.box[0] + line.box[2]) / 2
+                    width = max(1e-4, line.box[2] - line.box[0])
+                    target = None
+                    for index, (column_cx, column_w) in enumerate(centers):
+                        tolerance = max(0.015, 0.45 * max(width, column_w))
+                        if abs(cx - column_cx) <= tolerance:
+                            target = index
+                            break
+                    if target is None:
+                        columns.append([line])
+                        centers.append((cx, width))
+                    else:
+                        columns[target].append(line)
+                        count = len(columns[target])
+                        centers[target] = (
+                            sum((item.box[0] + item.box[2]) / 2 for item in columns[target]) / count,
+                            sum(max(1e-4, item.box[2] - item.box[0]) for item in columns[target]) / count,
+                        )
+                merged_columns = [merge_lines(column) for column in columns]
+                # 阅读顺序：日文竖排从右到左，最右列在前
+                merged_columns.sort(key=lambda item: -item.box[2])
+                return merged_columns
+            rows: list[list[OCRLine]] = []
+            centers: list[tuple[float, float]] = []
+            for line in sorted(group, key=lambda item: ((item.box[1] + item.box[3]) / 2, item.box[0])):
+                cy = (line.box[1] + line.box[3]) / 2
+                height = max(1e-4, line.box[3] - line.box[1])
+                target = None
+                for index, (row_cy, row_h) in enumerate(centers):
+                    tolerance = max(0.008, 0.55 * max(height, row_h))
+                    if abs(cy - row_cy) <= tolerance:
+                        target = index
+                        break
+                if target is None:
+                    rows.append([line])
+                    centers.append((cy, height))
+                else:
+                    rows[target].append(line)
+                    count = len(rows[target])
+                    centers[target] = (
+                        sum((item.box[1] + item.box[3]) / 2 for item in rows[target]) / count,
+                        sum(max(1e-4, item.box[3] - item.box[1]) for item in rows[target]) / count,
+                    )
+            merged_rows = [merge_lines(row) for row in rows]
+            merged_rows.sort(key=lambda item: item.box[1])
+            return merged_rows
+
+        # 先把相邻且方向一致的检测框合成一个文字块，再做行/列结构还原
         lines.sort(key=lambda line: (line.center_y, line.box[0]))
         groups: list[list[OCRLine]] = []
         for line in lines:
@@ -1142,41 +1456,45 @@ class HardSubtitleOCR:
                 continue
             previous = groups[-1][-1]
             gap = line.box[1] - previous.box[3]
-            # 分组间隙上限，防止（过滤残留的）超大行把远处行链进字幕组。
             threshold = min(max(previous.height, line.height), 0.22) * 1.7
             group_left = min(item.box[0] for item in groups[-1])
             group_right = max(item.box[2] for item in groups[-1])
             horizontal_gap = max(line.box[0] - group_right, group_left - line.box[2], 0.0)
-            same_block_horizontally = horizontal_gap <= max(previous.height, line.height) * 1.5
+            prev_vertical = previous.height > previous.width * 1.5
+            line_vertical = line.height > line.width * 1.5
+            max_width = max(previous.box[2] - previous.box[0], line.box[2] - line.box[0])
+            same_block_horizontally = (
+                prev_vertical == line_vertical
+                and horizontal_gap <= max(0.04, max_width * 0.75)
+            )
             if gap <= threshold and same_block_horizontally:
                 groups[-1].append(line)
             else:
                 groups.append([line])
-        # 排除紧贴画面左右下角的台标/水印，例如样例中的 Patreon 角标。
-        content_groups = []
+
+        content_structures: list[list[OCRLine]] = []
         for group in groups:
-            left = min(line.box[0] for line in group)
-            right = max(line.box[2] for line in group)
-            center = (left + right) / 2
-            right_corner = right > 0.94 and center > 0.76 and right - left < 0.50
-            left_corner = left < 0.06 and center < 0.24 and right - left < 0.50
-            if not right_corner and not left_corner:
-                content_groups.append(group)
-        groups = content_groups
-        if not groups:
+            structured = structure_lines(group)
+            if not structured:
+                continue
+            group_box = (
+                min(item.box[0] for item in structured),
+                min(item.box[1] for item in structured),
+                max(item.box[2] for item in structured),
+                max(item.box[3] for item in structured),
+            )
+            if not _is_corner_box(group_box):
+                content_structures.append(structured)
+        if not content_structures:
             return []
 
-        # 对每个 cy 簇各发一个 Observation（多轨字幕视频 / 叠加 logo / 水印条分别成段）。
         out: list[Observation] = []
-        # 按底部 cy 从大到小排（最靠底部的通常是主字幕，先出），
-        # 但 `_build_segments` 会靠 cy bucket 跟踪每轨，不依赖发射顺序。
-        groups.sort(key=lambda g: -max(line.box[3] for line in g))
-        for group in groups:
-            group.sort(key=lambda line: (line.center_y, line.box[0]))
-            text = "\n".join(line.text for line in group)
-            score = sum(line.score for line in group) / len(group)
-            obs = Observation(timestamp, text, _normalize_text(text), score, group)
-            out.append(obs)
+        content_structures.sort(key=lambda items: -max(item.box[3] for item in items))
+        for structured in content_structures:
+            text = "\n".join(item.text for item in structured)
+            total_chars = sum(max(1, len(item.text)) for item in structured)
+            score = sum(item.score * max(1, len(item.text)) for item in structured) / max(1, total_chars)
+            out.append(Observation(timestamp, text, _normalize_text(text), score, structured))
         return out
 
     def _build_observation(self, timestamp: float, raw_lines: list[OCRLine],
@@ -1236,7 +1554,7 @@ class HardSubtitleOCR:
 
     def _sample(self, video_path: Path, progress=None) -> tuple[list[Observation], dict]:
         per_frame: list[tuple[float, list[OCRLine]]] = []
-        batch: list[tuple[float, np.ndarray]] = []
+        pending_frames: list[tuple[float, np.ndarray]] = []
         interval = self.config.sample_interval
         video_end = self._video_end(video_path)
         if video_end <= 0:
@@ -1249,12 +1567,12 @@ class HardSubtitleOCR:
         metadata: dict = {}
 
         def flush() -> None:
-            if not batch:
+            if not pending_frames:
                 return
-            payloads = self._predict([image for _, image in batch])
-            for (ts, image), payload in zip(batch, payloads):
-                per_frame.append((ts, self._extract_raw_lines(image, payload)))
-            batch.clear()
+            payloads = self._predict([image for _, image in pending_frames])
+            for (timestamp, image), payload in zip(pending_frames, payloads):
+                per_frame.append((timestamp, self._extract_raw_lines(image, payload)))
+            pending_frames.clear()
 
         for frame, stream in self._decode(video_path):
             timestamp = float(frame.pts * frame.time_base)
@@ -1275,17 +1593,20 @@ class HardSubtitleOCR:
             last_frame_end = timestamp + frame_duration
             if timestamp + 1e-7 < next_sample:
                 continue
-            batch.append((timestamp, self._crop_frame(frame)))
+            # 每一采样帧都独立 OCR：不能因画面整体变化小而复用上一帧结果，
+            # 否则字幕消失/切换后仍沿用旧文字，出现“拖到下一句才切换”或漏起止点。
+            pending_frames.append((timestamp, self._crop_frame(frame)))
             next_sample += interval
             while next_sample <= timestamp + 1e-7:
                 next_sample += interval
-            if len(batch) >= self.config.ocr_batch_size:
+            if len(pending_frames) >= self.config.ocr_batch_size:
                 flush()
             if frame_count % 1200 == 0:
                 print(f"\r  采样 {timestamp:.1f} 秒，已识别 {len(per_frame)} 帧", end="", flush=True)
         flush()
-        watermark_keys = (_detect_watermark_keys([lines for _, lines in per_frame])
-                          | _detect_static_overlay_keys([lines for _, lines in per_frame]))
+        watermark_keys = (
+            _detect_watermark_keys([lines for _, lines in per_frame])
+            | _detect_static_overlay_keys([lines for _, lines in per_frame]))
         self._watermark_keys = watermark_keys
         self._subtitle_band = (
             _detect_subtitle_band([lines for _, lines in per_frame])
@@ -1295,8 +1616,8 @@ class HardSubtitleOCR:
         self._last_sample_times = sorted(ts for ts, _ in per_frame)
         for ts, lines in per_frame:
             observations.extend(self._build_observations(ts, lines, watermark_keys))
-        frame_count_for_log = len(per_frame)
-        print(f"\r  采样完成：{len(observations)} 帧 / 解码 {frame_count} 帧（抑制水印 {len(watermark_keys)} 项）" + " " * 12)
+        print(f"\r  采样完成：{len(observations)} 帧 / 解码 {frame_count} 帧"
+              f"（抑制水印 {len(watermark_keys)} 项）" + " " * 8)
         metadata.update({
             "decoded_frames": frame_count, "last_frame_pts": last_timestamp,
             "last_frame_end": last_frame_end or video_end,
@@ -1358,7 +1679,8 @@ class HardSubtitleOCR:
         for _, lines in per_frame:
             candidates = []
             for line in lines:
-                if _is_corner_line(line) or line.height > 0.30:
+                vertical = line.height > line.width * 1.5
+                if _is_corner_line(line) or (not vertical and line.height > 0.30) or line.height > 0.995:
                     continue
                 if band and not (band[0] - band[1] <= line.center_y <= band[0] + band[1]):
                     continue
@@ -1537,6 +1859,10 @@ class HardSubtitleOCR:
         # 例：NETFLIX シリーズ横幅 cy≈0.84 与 reporter 底部字幕 cy≈0.68
         #  被合并成一条 SRT cue，拆成两条同 timing 的 cue 以匹配 GT 的并行结构。
         segments = _split_streaming_overlay_segments(segments)
+        before_merge = len(segments)
+        segments = _merge_overlapping_ocr_segments(segments)
+        if len(segments) != before_merge:
+            print(f"  合并重叠/碎片字幕：{before_merge} -> {len(segments)} 条")
         output_segments = [SubtitleSegment(seg.start, seg.end, seg.choice.text, box=seg.box)
                            for seg in segments]
         review_images = []
@@ -1580,7 +1906,9 @@ def _fingerprint(video_path: Path, language: str, config: OCRConfig) -> str:
         "scan_scope": config.scan_scope, "min_confidence": config.min_confidence,
         "bottom_ratio": config.bottom_ratio, "sample_interval": config.sample_interval,
         "max_width": config.max_width, "detection_model": config.detection_model_name,
-        "recognition_model": config.recognition_model_name, "algorithm": ALGORITHM_VERSION,
+        "recognition_model": config.recognition_model_name,
+        "model_dir": str(config.model_dir or ""), "device": config.device,
+        "algorithm": ALGORITHM_VERSION,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -1649,6 +1977,9 @@ def recognize_screen_subtitles(target_dir: str, language: str, output_format: st
                 segments, "ocr", filter_config)
             details["filter"] = {"removed": filter_stats["removed"],
                                  "reasons": filter_stats["reasons"], **filter_verdict}
+            from tools.subtitle_filter import dedup_ocr_segments
+            segments, dedup_stats = dedup_ocr_segments(segments)
+            details["dedup"] = dedup_stats
             if not filter_verdict["valid"]:
                 print(f"  内容判定为无效字幕：{filter_verdict['reason']}，跳过写入")
             elif filter_stats["removed"]:
@@ -1692,12 +2023,21 @@ def recognize_screen_subtitles(target_dir: str, language: str, output_format: st
                     fps = detect_fps(str(video_path)) or 25.0
                 except Exception:  # noqa: BLE001
                     fps = 25.0
+            video_size = None
+            if output_format in ("ass", "ssa"):
+                try:
+                    from tools.subtitle_tools import detect_video_size
+                    video_size = detect_video_size(str(video_path))
+                except Exception:  # noqa: BLE001
+                    video_size = None
             if output_format == "idx":
-                if not generate_output(segments, str(srt_path), output_format, fps):
+                if not generate_output(segments, str(srt_path), output_format, fps,
+                                       video_size=video_size):
                     raise RuntimeError("IDX 写入失败")
             else:
                 srt_temporary = srt_path.with_name(srt_path.name + ".tmp")
-                if not generate_output(segments, str(srt_temporary), output_format, fps):
+                if not generate_output(segments, str(srt_temporary), output_format, fps,
+                                       video_size=video_size):
                     raise RuntimeError(f"{output_format.upper()} 临时文件写入失败")
                 os.replace(srt_temporary, srt_path)
             if srt_path.stat().st_size == 0:

@@ -6,5 +6,7 @@
 #     pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
 paddleocr==3.7.0
 paddlex==3.7.2
+# PP-OCRv6-Manga（默认画面模型）ONNX 推理；有 N 卡可换 onnxruntime-gpu
+onnxruntime==1.32.0
 # 固定 16.1.0：新版 av 与部分视频解码接口不兼容
 av==16.1.0

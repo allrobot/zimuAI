@@ -255,3 +255,216 @@ def clean_segments(segments: Sequence, kind: str, config: FilterConfig) -> tuple
     stats["kept"] = len(kept)
     verdict = judge_lines([str(getattr(segment, "text", "")) for segment in kept], config, weak_flags)
     return kept, stats, verdict
+
+
+# ==================== 画面文字去重 / 纠错 ====================
+
+_ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_CJK_RANGE = r"\u3040-\u30ff\u3400-\u9fff"
+_SPACE_BEFORE_PUNCT = re.compile(r"[ \t]+(?=[,.!?;:，。！？；：、])")
+# 只去掉同一行内多余的空格，不能匹配换行（否则会把竖排多列合并成一行）
+_CJK_SPACE = re.compile(rf"(?<=[{_CJK_RANGE}])[ \t\u3000]+(?=[{_CJK_RANGE}])")
+_REPEAT_PUNCT = re.compile(r"([,，。.!?！？、；;])\1{3,}")
+
+
+def polish_text(text: str, kind: str = "subtitle") -> str:
+    """保守的文字纠错：去控制符/零宽字符、规整空白与标点。
+
+    画面识别额外去掉中日文之间的多余空格（OCR 逐字检测常把竖排字拆开）；
+    不做容易误伤的词典级替换，避免把正常对白改错。
+    """
+    value = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    value = _ZERO_WIDTH.sub("", value).replace("\xa0", " ").replace("\u3000", " ")
+    value = "".join(ch for ch in value if ch == "\n" or ord(ch) >= 32)
+    lines: list[str] = []
+    for line in value.split("\n"):
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        if line:
+            lines.append(line)
+    value = "\n".join(lines)
+    value = _SPACE_BEFORE_PUNCT.sub("", value)
+    if kind == "ocr":
+        value = _CJK_SPACE.sub("", value)
+    value = _REPEAT_PUNCT.sub(lambda match: match.group(1) * 3, value)
+    return value.strip()
+
+
+def _dedup_key(text: str) -> str:
+    return re.sub(r"[^\w\u3040-\u30ff\u3400-\u9fff]+", "", str(text).casefold())
+
+
+def _boxes_near(first, second) -> bool:
+    """两个归一化文字框是否在同一位置（重叠或中心距离很近）。"""
+    if first is None or second is None:
+        return True
+    if len(first) != 4 or len(second) != 4:
+        return True
+    try:
+        ax = (float(first[0]) + float(first[2])) / 2
+        ay = (float(first[1]) + float(first[3])) / 2
+        bx = (float(second[0]) + float(second[2])) / 2
+        by = (float(second[1]) + float(second[3])) / 2
+    except (TypeError, ValueError):
+        return True
+    return abs(ax - bx) <= 0.12 and abs(ay - by) <= 0.12
+
+
+def dedup_ocr_segments(segments, max_gap: float = 0.35, similarity: float = 0.90):
+    """画面文字去重：合并同位置的重复/极相似字幕段，并做保守文字纠错。
+
+    返回 (处理后列表, 统计)。保留 segment 原有的 box 属性；时间取并集。
+    """
+    import difflib
+
+    stats = {"merged": 0, "removed": 0, "corrected": 0}
+    items = sorted(segments, key=lambda item: (item.start, item.end))
+    kept: list = []
+    for segment in items:
+        original = str(getattr(segment, "text", "") or "")
+        text = polish_text(original, "ocr")
+        if not text:
+            stats["removed"] += 1
+            continue
+        if text != original.strip():
+            stats["corrected"] += 1
+            segment.text = text
+        else:
+            segment.text = text
+        key = _dedup_key(text)
+        merged = False
+        for previous in reversed(kept):
+            if segment.start > previous.end + max_gap:
+                break
+            previous_key = _dedup_key(str(getattr(previous, "text", "")))
+            if not key or not previous_key:
+                continue
+            if not _boxes_near(getattr(segment, "box", None), getattr(previous, "box", None)):
+                continue
+            same = key == previous_key
+            ratio = difflib.SequenceMatcher(None, key, previous_key, autojunk=False).ratio()
+            if same or ratio >= similarity:
+                if len(text) > len(str(previous.text)):
+                    previous.text = text
+                    if getattr(segment, "box", None) is not None:
+                        previous.box = segment.box
+                previous.start = min(previous.start, segment.start)
+                previous.end = max(previous.end, segment.end)
+                stats["merged"] += 1
+                merged = True
+                break
+        if not merged:
+            kept.append(segment)
+    kept.sort(key=lambda item: (item.start, item.end))
+    return kept, stats
+
+
+# ==================== 语音识别结果整理 ====================
+
+_SENTENCE_END = (".", "!", "?", "。", "！", "？")
+_REPEAT_PHRASE = re.compile(r"([^\s，。！？,.!?]{4,}?)(?:[\s，。！？,.!?]*\1)+")
+
+
+def _collapse_repeated_phrase(text: str) -> str:
+    previous = None
+    current = str(text)
+    while previous != current:
+        previous = current
+        current = _REPEAT_PHRASE.sub(r"\1", current, count=1)
+    return current
+
+
+def _join_fragments(first: str, second: str) -> str:
+    left, right = first.rstrip(), second.lstrip()
+    if not left:
+        return right
+    if not right:
+        return left
+    if re.search(r"[A-Za-z0-9]$", left) and re.match(r"[A-Za-z0-9]", right):
+        return left + " " + right
+    return left + right
+
+
+def _should_merge_asr(previous: str, current: str, gap: float) -> bool:
+    previous_key, current_key = _dedup_key(previous), _dedup_key(current)
+    if not previous_key or not current_key:
+        return False
+    if previous_key == current_key:
+        return True
+    if gap > 0.32 or gap < -0.02:
+        return False
+    # 截断重复（例如上一段只识别出半句）：短句容易是长句里的巧合子串，要求至少 4 个字符
+    if min(len(previous_key), len(current_key)) >= 4 and (
+            previous_key in current_key or current_key in previous_key):
+        return True
+    combined = _join_fragments(previous, current)
+    compact = re.sub(r"\s+", " ", combined).strip()
+    has_cjk = bool(re.search(rf"[{_CJK_RANGE}]", compact))
+    limit = 34 if has_cjk else 90
+    if len(compact) > limit:
+        return False
+    if not previous.rstrip().endswith(_SENTENCE_END):
+        return True
+    if previous.rstrip().endswith(("，", "、", ",")):
+        return True
+    return gap <= 0.12 and len(compact) <= (18 if has_cjk else 48)
+
+
+def tidy_asr_cues(cues, min_duration: float = 0.65, merge_gap: float = 0.35):
+    """ASR 结果整理：文字纠错、重复幻觉清理、相邻同句合并、最短显示时长、去重叠。
+
+    cues: [(start, end, text), ...]；返回 (整理后的 cues, 统计)。
+    """
+    stats = {"merged": 0, "removed": 0, "corrected": 0, "extended": 0}
+    normalized: list[list] = []
+    for start, end, text in sorted(cues, key=lambda item: (item[0], item[1])):
+        original = str(text or "")
+        cleaned = _collapse_repeated_phrase(polish_text(original, "asr"))
+        if not cleaned:
+            stats["removed"] += 1
+            continue
+        if cleaned != original.strip():
+            stats["corrected"] += 1
+        start = max(0.0, float(start))
+        end = max(start, float(end))
+        normalized.append([start, end, cleaned])
+
+    # 1) 相邻重复（Whisper 循环幻觉）直接合并为一条
+    deduped: list[list] = []
+    for item in normalized:
+        if deduped:
+            previous = deduped[-1]
+            same = _dedup_key(previous[2]) and _dedup_key(previous[2]) == _dedup_key(item[2])
+            if same and item[0] <= previous[1] + 1.0:
+                previous[1] = max(previous[1], item[1])
+                stats["merged"] += 1
+                continue
+        deduped.append(item)
+
+    # 2) 相邻同句/断句碎片合并
+    merged: list[list] = []
+    for item in deduped:
+        if merged:
+            previous = merged[-1]
+            gap = item[0] - previous[1]
+            if _should_merge_asr(previous[2], item[2], gap):
+                previous[2] = _join_fragments(previous[2], item[2])
+                previous[1] = max(previous[1], item[1])
+                stats["merged"] += 1
+                continue
+        merged.append(item)
+
+    # 3) 最短显示时长（不侵占下一条开始时间）与去重叠
+    for index, item in enumerate(merged):
+        next_start = merged[index + 1][0] if index + 1 < len(merged) else None
+        if next_start is not None and item[1] > next_start:
+            item[1] = max(item[0] + 0.05, next_start - 0.01)
+        if item[1] - item[0] < min_duration:
+            target = item[0] + min_duration
+            if next_start is not None:
+                target = min(target, max(item[1], next_start - 0.01))
+            if target > item[1]:
+                item[1] = target
+                stats["extended"] += 1
+        if item[1] <= item[0]:
+            item[1] = item[0] + 0.05
+    return [(round(start, 3), round(end, 3), text) for start, end, text in merged], stats

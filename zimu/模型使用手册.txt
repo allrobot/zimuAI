@@ -9,6 +9,22 @@ AI 字幕工作台 · 模型使用手册
   · 建议模型文件夹名只用英文、数字、下划线、短横线。
   · 源码版根目录为 zimu\，打包版根目录为 SubtitleStudio\，两者目录结构相同。
 
+  基础分发包与可选模型：
+    · 基础包内置（体积小、开箱即用）：
+        画面：PP-OCRv6_medium、PP-OCRv6-Manga（仅约 24 MB）
+        语音：faster-whisper-large-v3、parakeet-tdt-0.6b-ja
+      只使用下拉框中选中的模型，不会自动切换；画面识别页会悬浮提示几秒：
+      默认 PP-OCRv6-Manga；要显卡加速或多语言可选 PP-OCRv6_medium。
+    · 可选模型（界面点【下载可选模型】）：
+        画面：PP-OCRv5_server（约 170 MB，实测日文/竖排较强）
+        语音：parakeet-tdt-0.6b-v3（约 2.5 GB）、anime-whisper（约 3.0 GB）、
+              Qwen3-ASR-0.6B（约 1.9 GB）
+    · 下载固定使用国内镜像 hf-mirror.com（无需也不应直连 huggingface.co），
+      按类型保存到 models\ocr 或 models\asr，下载完成点【刷新模型】即可选择。
+    · 下载提示：若镜像仍失败，请检查网络或尝试开启/关闭 VPN/代理；中途中断会保留已下载文件，
+      重新运行可续传；失败时脚本会提示网络/VPN、授权、磁盘空间等原因。
+      也可在命令行运行：runtime_asr\python.exe download_optional_models.py --all
+
 二、画面模型（OCR）
   1) 目录格式
      models\ocr\<模型名>\
@@ -17,9 +33,11 @@ AI 字幕工作台 · 模型使用手册
        model.json（可选）
      缺 det\ 或 rec\，或缺少 inference.* 文件，不会出现在下拉框。
 
-  2) 当前内置：PP-OCRv6_medium（已是 PP-OCRv6 最高质量档）
-     官方只有 tiny < small < medium 三档，不存在 PP-OCRv6_large/server；
-     PP-OCRv6_medium 精度高于上一代 PP-OCRv5_server，无需再找更高档。
+  2) 当前内置：PP-OCRv6_medium 与 PP-OCRv6-Manga
+     官方 PP-OCRv6 只有 tiny < small < medium 三档（medium 为最高档），
+     不存在 PP-OCRv6_large/server；实测日文/竖排场景 PP-OCRv5_server 有时略优于
+     PP-OCRv6_medium，但综合中/英/日/竖排与速度，内置的 PP-OCRv6-Manga 表现最好，
+     因此默认选 PP-OCRv6-Manga；普通横字幕/多语言可手动选 PP-OCRv6_medium。
 
   3) 下载其它 OCR 模型（hf-mirror 镜像）
      在 zimu（或 SubtitleStudio）目录打开 PowerShell：
@@ -40,18 +58,44 @@ AI 字幕工作台 · 模型使用手册
        {"detection_model_name": "PP-OCRv6_small_det",
         "recognition_model_name": "PP-OCRv6_small_rec"}
 
-  5) 艺术字/竖排增强模型：PP-OCRv6-Manga（内置可选）
-     位于 models\ocr\PP-OCRv6-Manga\，包含 det\manga_det.onnx、rec\manga_rec.onnx、
-     ppocrv6_dict.txt；模型下拉框会自动出现，也可在 config.ini 指定：
+  5) 艺术字/竖排增强模型：PP-OCRv6-Manga（基础包内置，约 24MB）
+     位于 models\ocr\PP-OCRv6-Manga\（det\manga_det.onnx、rec\manga_rec.onnx、
+     ppocrv6_dict.txt），模型下拉框会自动出现，也可在 config.ini 指定：
        model_dir=models/ocr/PP-OCRv6-Manga
-     适合动画/漫画、粗描边艺术字、竖排日文/中文；支持 ja/zh/en，使用 CPU ONNX，
-     速度慢于 GPU 的 PP-OCRv6_medium，普通视频仍推荐 medium。
-     重新下载：hf-mirror.com/neavo/PP-OCRv6-Manga 的 det\manga_det.onnx、
-     rec\manga_rec.onnx、ppocrv6_dict.txt 放入同名目录即可。
+     适合动画/漫画、粗描边艺术字、竖排日文/中文；官方支持语言为 ja、zh
+     （英语字符可识别但非官方语言；多语言横字幕请选 PP-OCRv6_medium）。
+     综合实测最优，已设为默认画面模型；也可手动切换到 GPU 的 PP-OCRv6_medium。
+     识别时会沿文字方向自动留出少量裁剪余量（横排左右 8%、上下 5%，竖排上下 3%），
+     找回被检测框切掉的句末句号/括号/列尾引号并稳定小假名识别；低置信的异常宽短文本
+     （背景色块/装饰条误检）会被自动过滤。
+     加速说明：Manga 使用 ONNX Runtime；当前基础运行包内置 CPU 版 onnxruntime。
+     若在运行环境中换成 onnxruntime-gpu（并具备匹配的 CUDA/cuDNN）或 onnxruntime-directml，
+     程序会自动优先用 GPU 执行，初始化失败则自动退回 CPU。
 
   6) 画面扫描、误检控制与 ASS 定位
      config.ini [hardsub_ocr] 默认 scan_scope=full：整帧扫描任意位置/字号文字，
-     并把检测框写入 ASS 的 \pos 与 \fs，保持原画面位置和大致字号，重叠字幕自动上下避让。
+     并输出 ASS/SSA 的 \pos 与 \fs。
+     ASS/SSA 的 PlayResX/PlayResY 自动读取每个视频的真实分辨率（ffprobe，含旋转信息），
+     不再写死 1920×1080；字号/描边/边距按短边换算，所以横屏、竖屏、方屏视频都能正确显示。
+     字号按 libass 实际渲染标定：横排字号 ≈ 框高 ÷ 行数 ÷ 0.89；竖排同时受
+     “框高 ÷ (字数-0.3)”和“框宽 ÷ (列数-0.25)”约束（libass 行距约 1×字号、墨迹高约 0.71×字号），
+     因此提取字幕与原字幕大小一致，不再小一号或超出屏幕。
+     多列竖排保留原排版（每列一个事件、逐字竖排、从右到左的阅读顺序），不会再压成一行；
+     同一列被检测器切成上下断裂的两段会自动拼回同一列。字幕严格保持原文的换行/列数，
+     不自动换行、不自动拆列；实在超出画面时只逐级缩小字号。
+     界面“字幕布局”可选：避让原文字框（默认）/ 跟随原文字位置 / 底部居中（常规字幕）；
+     只有 ASS/SSA 支持位置、字号与排版，选择 SRT/VTT/SUB/IDX 时界面会自动隐藏“字幕布局”。
+     避让布局会在原文字框上下左右附近寻找空位，避开其它文字框和已排字幕、不超出画面；
+     空间拥挤时保持原换行/列数并缩小字号；竖排多列在避让布局下同样保持分列排版，
+     贴边竖排不会被当角标过滤。台标/水印检测已改为全自动判断，无需手动调参。
+     重叠/碎片字幕自动合并（同一位置、内容相近且时间重叠或紧邻的轨道），避免一句字幕断断续续；
+     只有单个采样帧出现的转场误检会被丢弃。移动装饰物误识别的短文字按“位置漂移+持续时间”
+     过滤，不再按字符数一刀切删除单字符。
+     采样：每 0.25 秒采样帧都独立 OCR（不再因画面变化小而复用前帧，避免拖到下一句/漏起止点）；
+     起止边界取相邻空白采样与首末出现采样的中点。竖排多列被检测器合并成一个宽框时，
+     Manga 会自动按列拆分分别识别（低置信乱码问题）。
+     画面文字会做保守去重/纠错：同位置重复或极相似的 OCR 段自动合并，清理零宽字符、
+     多余空格与标点。
      只想识别底部字幕时改成 scan_scope=bottom（bottom_ratio 控制范围）。
      误检控制：min_confidence（默认 0.38）过滤低置信文字；整段静止的台标/招牌、角标、
      过小文字和纯符号噪声会被自动过滤。仍然误检时可调高 min_confidence 或改 scan_scope=bottom。
@@ -69,32 +113,50 @@ AI 字幕工作台 · 模型使用手册
 
      下载后点【刷新模型】即可使用。注意：openai/whisper-large-v3 原始 PyTorch 版
      （只有 model.safetensors）不能按 Whisper 使用。
-     所有 faster-whisper 模型都会启用词级时间戳，并由通用静音裁剪兜底
-     （优先 Silero VAD 抗背景音乐/噪声，失败时回退能量检测）。
+     anime-whisper（可选下载，基础包不含，models\asr\anime-whisper，CTranslate2 格式，约 3.0GB）：
+     动画/游戏日语语音增强模型，仅支持日语，GPU 加速。程序首次加载时会用独立子进程自动探测
+     模型能否安全使用词级时间戳；不支持时会自动改为按所选 VAD 切段逐段识别（时间取语音区间），
+     避免 CTranslate2 原生崩溃（anime-whisper、kotoba-whisper 等特殊转换版属于此类）。
+     普通 Whisper 模型默认启用词级时间戳，并由界面选择的 VAD 裁掉末尾静音（默认 TEN VAD）；
+     写出前会自动整理结果：清理重复幻觉、合并相邻同句碎片、保证最短显示时长并去除重叠。
 
-  2) Parakeet（transformers Parakeet TDT）
+  2) Parakeet（transformers Parakeet TDT / CTC）
      判断条件：config.json 中 model_type/architectures 含 parakeet，且有
-     model.safetensors。当前内置：nvidia/parakeet-tdt-0.6b-v3（约 2.4GB）。
-     仅支持英文等 25 种欧洲语言，不支持中文/日语。
-     其它语言请用 faster-whisper-large-v3；显式选中文/日语+Parakeet 会报错提示。
+     model.safetensors。当前：
+     · parakeet-tdt-0.6b-ja（基础包内置，日语专用，NVIDIA parakeet-tdt_ctc-0.6b-ja 的
+       HuggingFace transformers 转换版，CTC，约 2.3GB，CPU 运行）；
+     · parakeet-tdt-0.6b-v3（可选下载，约 2.5GB，25 种欧洲语言，TDT，CPU 运行）。
+     日语口语/NSFW 等场景推荐 parakeet-tdt-0.6b-ja；文件夹名含 -ja/_ja 等即可放行日语。
+     原版 v3 不支持中文/日语；中文请用 faster-whisper-large-v3。
 
-  3) 其它 ASR 架构（SenseVoice、FunASR、NeMo 等）
-     目前 worker_asr.py 只实现 Whisper 与 Parakeet 两条推理路径；其它架构需在
-     worker_asr.py 增加引擎分支后才能放入 models\asr 自动使用。
-     新分支必须输出词/字级或准确的结束时间；写出字幕前程序还会用 Silero VAD/音频能量
-     自动裁掉末尾明显静音（通用兜底），避免任何新模型把字幕拖到下一句。
+  3) Qwen3-ASR（transformers）
+     判断条件：config.json 中 model_type=qwen3_asr 或架构 Qwen3ASRForConditionalGeneration。
+     Qwen3-ASR-0.6B（可选下载，约 1.9GB，支持多语言，界面默认只开放日语选项）。
+     Qwen3-ASR 无原生时间戳：程序按所选 VAD 切段，逐段识别并用语音区间作为字幕时间；
+     兼容旧仓库 thinker.* 权重前缀与 thinker_config 嵌套配置。内置 torch 为 CPU 版，速度较慢。
+
+  4) 其它 ASR 架构（SenseVoice、FunASR、NeMo 等）
+     目前 worker_asr.py 已实现 Whisper/CTranslate2、Parakeet TDT/CTC、Qwen3-ASR 推理路径；
+     其它架构需在 worker_asr.py 增加引擎分支后才能放入 models\asr 自动使用。
+     界面的“默认静音区间检测”只运行所选的一种 VAD（TEN VAD 默认 / Silero / 能量检测），
+     写出字幕后按所选 VAD 裁掉末尾明显静音，避免字幕拖到下一句。
 
 四、模型与语言选项（config.ini）
   · [language_names]：语言代码 = 下拉框显示名（如 fr = 法语）
   · [model_languages]：模型文件夹名（支持 * ? 通配）= 逗号分隔语言代码
-    匹配顺序：精确名 -> 通配符 -> * 兜底；auto 始终为“默认语言”。
-  · [model_descriptions]：模型文件夹名（支持 * ? 通配）= 悬浮在下拉框/选项上显示的说明；
-    用 \n 换行，例如：
-      my_ocr = 我的画面模型｜GPU 加速\n支持中/英\n可在 ini 中修改本说明
-  · 模型排序：GPU 加速模型优先且为默认选择（PP-OCRv6_medium / faster-whisper-large-v3）；
-    CPU 模型（PP-OCRv6-Manga / Parakeet）排在其后。
+    匹配顺序：精确名 -> 通配符 -> * 兜底；写了 auto 才显示“默认语言”，
+    只写 ja 等单一语言（如日语专用模型）时下拉框只显示该语言。
+  · [model_descriptions]：模型文件夹名（支持 * ? 通配）= 悬浮在下拉框/选项上显示的一行说明，
+    例如：my_ocr = 我的画面模型
+  · 模型排序：默认模型（PP-OCRv6-Manga / faster-whisper-large-v3）排第一，
+    其余 GPU 模型优先，CPU 模型排后。
+  · CPU 运行的模型悬浮框会用红字提示“CPU 运行（较慢）”；新模型未在
+    [model_descriptions] 配置时，悬浮框会提示在 config.ini 中补写说明。
+  · 画面识别选项卡的“字幕布局”：避让原文字框（默认）/ 跟随原文字位置 / 底部居中；
+    语音识别选项卡的“默认静音区间检测”：TEN VAD（默认）/ Silero VAD / 能量检测。
+    两个选项卡的【还原默认】按钮可一键恢复默认语言、格式、布局/VAD 与默认模型。
   · 修改保存 config.ini 后点【刷新模型】重新加载，无需重启；
-    当前选中的语言若不被新模型支持，会自动回退到“默认语言”。
+    当前选中的语言若不被新模型支持，会自动回退到第一项可用语言。
 
 五、常见问题
   Q：模型放好了但下拉框没有？
@@ -106,7 +168,18 @@ AI 字幕工作台 · 模型使用手册
   A：程序已过滤整段静止文字、角标和低置信文字；仍误检时调高 min_confidence，
      或把 scan_scope 改为 bottom 只识别底部字幕带。
   Q：Parakeet 报不支持中文/日语？
-  A：切换 faster-whisper-large-v3，或把默认语言改为“默认语言/英语”。
+  A：原版 v3 不支持；日语请放 parakeet-tdt-0.6b-ja 微调版并选择“日语/默认语言”，
+     中文请切换 faster-whisper-large-v3。
+  Q：动态漫画多个气泡字幕都跑到画面底部？
+  A：确认使用 PP-OCRv6-Manga 或 PP-OCRv6_medium（整帧模式 scan_scope=full），
+     新版会同时追踪多个气泡并按各气泡检测框输出 ASS 位置。
+  Q：竖排/右侧贴边字幕识别不到？
+  A：已修复贴边竖排文字被误判为角标/水印、同一列被切成两段、两列被压成一行/误拆成两列等问题；
+     竖排/艺术体请在模型下拉框手动选择内置的 PP-OCRv6-Manga（程序不会自动切换模型），
+     一般横字幕使用 PP-OCRv6_medium。
+  Q：新加了模型但悬浮框没有说明？
+  A：悬浮框会提示在 config.ini 的 [model_descriptions] 加一行“模型文件夹名 = 说明”，
+     保存后点【刷新模型】即可。
   Q：模型加载失败 / 显存不足？
   A：关闭其它占显存的程序；Whisper 会自动尝试 int8 或 CPU。
   Q：迁移到别的电脑？

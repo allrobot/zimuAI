@@ -83,7 +83,8 @@ def resolve_output_path(video: Path, fmt: str) -> Path:
 
 
 def process_one(engine, video: Path, index: int, requested: str, language_from_filename,
-                output_format: str, temp_dir, filter_config=None) -> tuple[str, str, int]:
+                output_format: str, temp_dir, filter_config=None,
+                layout: str = "avoid") -> tuple[str, str, int]:
     """返回 (状态, 说明, 条数)。"""
     if not video.is_file():
         return "error", f"视频不存在：{video}", 0
@@ -115,8 +116,14 @@ def process_one(engine, video: Path, index: int, requested: str, language_from_f
     if filter_stats["removed"]:
         emit(event="info", index=index,
              message=f"筛选删除 {filter_stats['removed']} 行无意义内容")
+    from tools.subtitle_filter import dedup_ocr_segments
+    segments, dedup_stats = dedup_ocr_segments(segments)
+    if dedup_stats["merged"] or dedup_stats["removed"] or dedup_stats["corrected"]:
+        emit(event="info", index=index,
+             message=f"画面文字整理：合并重复 {dedup_stats['merged']} 条，"
+                     f"纠错 {dedup_stats['corrected']} 条，删除 {dedup_stats['removed']} 条")
     emit(event="stage", index=index, text="写入字幕")
-    from tools.subtitle_tools import detect_fps, generate_output
+    from tools.subtitle_tools import detect_fps, detect_video_size, generate_output
     target = resolve_output_path(video, output_format)
     fps = 25.0
     if output_format in ("sub", "idx"):
@@ -124,13 +131,21 @@ def process_one(engine, video: Path, index: int, requested: str, language_from_f
             fps = detect_fps(str(video)) or 25.0
         except Exception:  # noqa: BLE001
             fps = 25.0
+    video_size = None
+    if output_format in ("ass", "ssa"):
+        try:
+            video_size = detect_video_size(str(video))
+        except Exception:  # noqa: BLE001
+            video_size = None
     if output_format == "idx":
         # idx 与同名 sub 成对出现，直接写最终名（改名会让索引里的文件名对不上）
-        if not generate_output(segments, str(target), output_format, fps):
+        if not generate_output(segments, str(target), output_format, fps, layout,
+                               video_size=video_size):
             raise RuntimeError("IDX 写入失败")
     else:
         temporary = target.with_name(target.name + ".tmp")
-        if not generate_output(segments, str(temporary), output_format, fps):
+        if not generate_output(segments, str(temporary), output_format, fps, layout,
+                               video_size=video_size):
             raise RuntimeError(f"{output_format.upper()} 写入失败")
         os.replace(temporary, target)
     if target.stat().st_size == 0 or not segments:
@@ -153,6 +168,8 @@ def main() -> int:
     parser.add_argument("--model", default="", help="画面模型文件夹（含 det/rec 子目录）")
     parser.add_argument("--format", default="ass",
                         choices=["ass", "srt", "ssa", "vtt", "sub", "idx"])
+    parser.add_argument("--layout", default="avoid", choices=["follow", "avoid", "bottom"],
+                        help="ASS 字幕布局：follow=跟随原文字位置 / avoid=避让原文字框 / bottom=底部居中")
     args = parser.parse_args()
 
     if args.ffmpeg:
@@ -217,7 +234,7 @@ def main() -> int:
         emit(event="video_start", index=index)
         try:
             status, detail, cues = process_one(engine, video, index, requested, _language_from_filename,
-                                               args.format, temp_dir, filter_config)
+                                               args.format, temp_dir, filter_config, args.layout)
             if status == "done":
                 emit(event="done", index=index, srt=detail, cues=cues)
             elif status == "empty":

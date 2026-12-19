@@ -29,6 +29,16 @@ OUT = DIST / "SubtitleStudio"
 FFMPEG_BIN = HERE / "bin"
 FALLBACK_FFMPEG_BIN = Path(r"C:\Tools\Video_Tools\ffmpeg_Tools\ffmpeg-2026-06-26-git-d66e84695b-full_build\bin")
 WHISPER_CACHE = Path.home() / ".cache" / "huggingface" / "hub" / "models--Systran--faster-whisper-large-v3"
+# 基础分发包保留轻量模型：PP-OCRv6_medium、PP-OCRv6-Manga（仅 24MB）、
+# faster-whisper-large-v3、parakeet-tdt-0.6b-ja；大体积模型由界面【下载可选模型】按需下载。
+BASE_MODELS = {
+    "ocr": {"PP-OCRv6_medium", "PP-OCRv6-Manga"},
+    "asr": {"faster-whisper-large-v3", "parakeet-tdt-0.6b-ja"},
+}
+KNOWN_OPTIONAL_MODELS = {
+    "ocr": set(),
+    "asr": {"parakeet-tdt-0.6b-v3", "anime-whisper", "Qwen3-ASR-0.6B"},
+}
 
 
 def run(command: list[str]) -> None:
@@ -82,7 +92,7 @@ def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copy2(staged / "SubtitleStudio.exe", OUT / "SubtitleStudio.exe")
     copy_tree(staged / "_internal", OUT / "_internal")
-    for name in ("worker_ocr.py", "worker_asr.py"):
+    for name in ("worker_ocr.py", "worker_asr.py", "download_optional_models.py"):
         shutil.copy2(HERE / name, OUT / name)
     for doc_name in ("使用说明.txt", "模型使用手册.txt"):
         doc = HERE / doc_name
@@ -123,7 +133,8 @@ def main() -> None:
         else:
             print(f"  [警告] 找不到 {source}")
 
-    print("[4/5] 复制模型（画面 models/ocr + 语音 models/asr，首次约 6 GB）…")
+    print("[4/5] 复制基础模型（画面 PP-OCRv6_medium / PP-OCRv6-Manga + 语音 faster-whisper-large-v3 / "
+          "parakeet-tdt-0.6b-ja；大体积模型为可选下载，不打包进分发包）…")
     # 旧版目录 models/hardsub_ocr、models/whisper 已被 models/ocr、models/asr 取代，清理避免重复体积
     for obsolete in ("hardsub_ocr", "whisper"):
         old = OUT / "models" / obsolete
@@ -147,12 +158,22 @@ def main() -> None:
             elif not any((model / marker).is_file()
                          for marker in ("model.bin", "model.safetensors", "config.json")):
                 continue
+            if model.name not in BASE_MODELS.get(kind, set()):
+                print(f"  可选模型不打包（用户可在界面点【下载可选模型】下载）：{kind}/{model.name}")
+                continue
             destination = target_root / model.name
             if destination.is_dir() and any(destination.iterdir()):
                 print(f"  已有模型，跳过：{kind}/{model.name}")
                 continue
             copy_tree(model, destination)
             print(f"  已复制模型：{kind}/{model.name}")
+    # 清理旧构建残留的可选模型，确保基础分发包体积不膨胀
+    for kind, names in KNOWN_OPTIONAL_MODELS.items():
+        for name in names:
+            stale = OUT / "models" / kind / name
+            if stale.is_dir():
+                shutil.rmtree(stale)
+                print(f"  已从分发包移除可选模型：{kind}/{name}")
     # 旧版兼容：若源码目录没有 Whisper 模型，则尝试从 HuggingFace 缓存补齐
     whisper_dst = OUT / "models" / "asr" / "faster-whisper-large-v3"
     if not (whisper_dst / "model.bin").is_file() and WHISPER_CACHE.is_dir():
