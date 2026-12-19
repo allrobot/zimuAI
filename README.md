@@ -56,14 +56,23 @@ Windows 桌面字幕生成工具：识别视频画面文字（默认 PP-OCRv6-Ma
 ### 打包版目录结构（三个 runtime 文件夹缺一不可）
 
   ├─ SubtitleStudio.exe              主程序（源码为 subtitle_studio.py）
+  
   ├─ worker_ocr.py / worker_asr.py   画面 / 语音识别工作进程
+  
   ├─ download_optional_models.py     可选模型下载脚本
+  
   ├─ tools\                          识别引擎代码
+  
   ├─ runtime_ocr\ runtime_ocr129\ runtime_asr\   内置运行环境
+  
   ├─ models\ocr\ models\asr\         画面 / 语音模型
+  
   ├─ bin\ffmpeg.exe                  视频 / 音频处理（含 ffprobe.exe）
+  
   ├─ config.ini                      识别参数、语言映射、筛选规则
+  
   ├─ doc\                            参数与原理详解（进阶查阅）
+  
   ├─ 使用说明.txt / 模型使用手册.txt
 
 
