@@ -1,0 +1,93 @@
+AI 字幕工作台 · 模型扩展与下载（进阶参考）
+================================================================
+本文件是《模型使用手册》的补充：目录格式、下载命令、语言配置与排障细节。
+日常使用只需按《模型使用手册》把模型放进对应目录并点【刷新模型】。
+
+
+一、模型目录格式
+  1. 画面模型（OCR）：models\ocr\<模型名>\
+       det\  inference.json / inference.pdiparams / inference.yml
+       rec\  inference.json / inference.pdiparams / inference.yml
+       model.json（可选）
+     缺 det\、rec\ 或缺少 inference.* 文件时，不会出现在下拉框。
+  2. 语音模型（ASR）：models\asr\<模型名>\
+       Whisper：model.bin（CTranslate2 格式）
+       Parakeet / Qwen3-ASR：config.json + model.safetensors
+     其它架构（SenseVoice、FunASR、NeMo 等）需要在 worker_asr.py 增加引擎分支后才能使用。
+  3. 可选 model.json（需要指定 PaddleOCR 内部模型名时）
+       {"detection_model_name": "PP-OCRv6_small_det",
+        "recognition_model_name": "PP-OCRv6_small_rec"}
+     det 与 rec 必须同档成对，不能混用。
+  4. models\ocr 下出现 func_ret、locks、temp 是 Paddle 的缓存目录，
+     不会出现在下拉框，关闭程序后可删除。
+
+
+二、模型下载
+  1. 推荐方式：界面点【下载可选模型】（脚本 download_optional_models.py 固定使用
+     国内镜像 hf-mirror.com，按类型保存到 models\ocr 或 models\asr，支持断点续传）。
+     也可命令行一次下载全部可选模型：
+       .\runtime_asr\python.exe download_optional_models.py --all
+  2. 手动下载（PowerShell，在 zimu / SubtitleStudio 目录执行）：
+       $env:HF_ENDPOINT = "https://hf-mirror.com"
+       $py = ".\runtime_asr\python.exe"
+
+       # OCR：det 与 rec 必须同档成对
+       & $py -m huggingface_hub.cli.hf download PaddlePaddle/PP-OCRv6_small_det --local-dir .\models\ocr\PP-OCRv6_small\det
+       & $py -m huggingface_hub.cli.hf download PaddlePaddle/PP-OCRv6_small_rec --local-dir .\models\ocr\PP-OCRv6_small\rec
+
+       # Whisper
+       & $py -m huggingface_hub.cli.hf download Systran/faster-whisper-medium --local-dir .\models\asr\faster-whisper-medium
+     浏览器下载同理：打开 hf-mirror.com/<仓库>/tree/main 下载模型文件放入对应目录。
+     下载后回界面点【刷新模型】。
+  3. 注意：openai/whisper-large-v3 原始 PyTorch 版（只有 model.safetensors）
+     不能按 Whisper 使用，需要 CTranslate2 格式（含 model.bin）。
+
+
+三、内置与可选模型
+  1. 基础包内置（体积小、开箱即用）
+     · 画面：PP-OCRv6-Manga（默认，约 24MB）、PP-OCRv6_medium
+     · 语音：faster-whisper-large-v3（默认）、parakeet-tdt-0.6b-ja（日语）
+  2. 可选下载
+     · 画面：PP-OCRv5_server（约 170MB，实测日文/竖排较强）
+     · 语音：parakeet-tdt-0.6b-v3（约 2.5GB）、anime-whisper（约 3.0GB）、
+             Qwen3-ASR-0.6B（约 1.9GB）
+  3. 官方 PP-OCRv6 只有 tiny < small < medium 三档（medium 为最高档），
+     不存在 PP-OCRv6_large/server；想更快可把 medium 换成 small / tiny。
+  4. 程序只使用下拉框中选中的模型，不会自动切换；换模型请手动选择后点【刷新模型】。
+
+
+四、语言与说明配置（config.ini）
+  · [language_names]：语言代码 = 下拉框显示名（如 fr = 法语）。
+  · [model_languages]：模型文件夹名（支持 * ? 通配）= 逗号分隔语言代码。
+    匹配顺序：精确名 -> 通配符 -> * 兜底；写了 auto 才显示“默认语言”，
+    只写 ja 等单一语言（如日语专用模型）时下拉框只显示该语言。
+  · [model_descriptions]：模型文件夹名（支持通配）= 悬浮在下拉框/选项上显示的一行说明。
+    新模型没配置说明时，悬浮框会提示在 config.ini 补一行。
+  · 模型排序：默认模型（PP-OCRv6-Manga / faster-whisper-large-v3）排第一，
+    其余 GPU 模型优先，CPU 模型排后；CPU 模型的悬浮框用红字提示“CPU 运行（较慢）”。
+  · 修改并保存 config.ini 后点【刷新模型】重新加载，无需重启；
+    当前选中的语言若不被新模型支持，会自动回退到第一项可用语言。
+
+
+五、模型说明（当前已知）
+  · PP-OCRv6-Manga：动画/漫画、粗描边艺术字、竖排日文/中文；官方支持语言 ja、zh
+    （英语字符可识别但非官方语言）。详见《技术细节与参数》。
+  · PP-OCRv6_medium：通用横字幕/多语言，GPU Paddle 推理，速度快。
+  · PP-OCRv5_server：实测日文/竖排有时略优于 medium，体积约 170MB。
+  · anime-whisper：动画/游戏日语语音增强模型，仅支持日语，GPU 加速。
+  · parakeet-tdt-0.6b-ja：日语口语（含 NSFW）推荐；文件夹名含 -ja/_ja 即放行日语。
+  · parakeet-tdt-0.6b-v3：25 种欧洲语言，不支持中文/日语。
+  · Qwen3-ASR-0.6B：多语言（界面默认只开放日语选项），无原生时间戳，CPU 运行较慢。
+
+
+六、常见问题（进阶）
+  Q：模型放好了但下拉框没有？
+  A：检查目录层级与必需文件（见第一节），放好后点【刷新模型】或重启。
+  Q：Parakeet 报语言不支持？
+  A：原版 v3 不支持中文/日语；日语选 parakeet-tdt-0.6b-ja 或 anime-whisper /
+     Qwen3-ASR-0.6B，中文改用 faster-whisper-large-v3。
+  Q：下载失败 / 中断？
+  A：固定走 hf-mirror.com 镜像，失败请检查网络或尝试开启/关闭 VPN；
+     已下载文件会保留，重新运行可续传；注意预留磁盘空间（见下载提示）。
+  Q：迁移到别的电脑？
+  A：复制整个 zimu（或 SubtitleStudio）目录（含 runtime、models、ffmpeg）即可。

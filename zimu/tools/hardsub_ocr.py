@@ -178,10 +178,17 @@ class OCRLine:
     text: str
     score: float
     box: tuple[float, float, float, float]
+    frame_aspect: float = 1.0  # 视频高/宽，用于把归一化框还原为真实像素方向
 
     @property
     def center_y(self) -> float:
         return (self.box[1] + self.box[3]) / 2
+
+    @property
+    def is_vertical(self) -> bool:
+        # 短竖列（2 字）像素高宽比可能只有 1.4 左右，阈值要低于长竖列；
+        # 普通横排 2 字宽约为高的 2 倍（高/宽≈0.5），不会误判。
+        return self.height * self.frame_aspect > self.width * 1.2
 
     @property
     def height(self) -> float:
@@ -470,7 +477,9 @@ def _is_corner_line(line: OCRLine) -> bool:
     center_x = (box[0] + box[2]) / 2
     line_width = box[2] - box[0]
     line_height = box[3] - box[1]
-    if line_height > 0.14 or line_width >= 0.50:
+    # 只有贴边的小字才可能是角标；字幕可能出现在画面任意位置，不能按固定 y 区域判断，
+    # 也不应把正常大小的顶部/底部字幕误删（会再结合同帧字号上下文过滤）。
+    if line_height > 0.10 or line_width >= 0.30:
         return False
     right_corner = box[2] > 0.94 and center_x > 0.76
     left_corner = box[0] < 0.06 and center_x < 0.24
@@ -481,7 +490,7 @@ def _is_corner_box(box: tuple[float, float, float, float]) -> bool:
     """按外接框判断整组文字是否是紧贴左右角的小字角标（竖排长句不算）。"""
     left, top, right, bottom = box
     width, height = right - left, bottom - top
-    if height > 0.14 or width >= 0.50:
+    if height > 0.10 or width >= 0.30:
         return False
     center_x = (left + right) / 2
     return (right > 0.94 and center_x > 0.76) or (left < 0.06 and center_x < 0.24)
@@ -498,7 +507,7 @@ def _is_side_region(line: OCRLine) -> bool:
     return center_x < 0.30 or center_x > 0.70
 
 
-def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence: float = 0.90) -> set:
+def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence: float = 0.65) -> set:
     """识别几乎整段视频持续出现在侧边区域的文本（台标/水印），返回需抑制的键集合。
 
     注意不能把阈值设得太低：动态漫画的气泡、左右侧字幕也会在侧边停留数秒，
@@ -521,7 +530,7 @@ def _detect_watermark_keys(per_frame_lines: list[list[OCRLine]], min_persistence
 
 
 def _detect_static_overlay_keys(per_frame_lines: list[list[OCRLine]],
-                                min_persistence: float = 0.90, min_frames: int = 20) -> set:
+                                min_persistence: float = 0.65, min_frames: int = 20) -> set:
     """识别整段视频几乎一直停在同一位置的文字（台标/固定招牌/水印），任何区域都抑制。
 
     动态漫画气泡通常只停留几秒，连续 20 帧以上（约 6 秒）且 >=85% 采样帧都在同一位置
@@ -665,9 +674,34 @@ def _line_set_overlap(first_text: str, second_text: str) -> float:
     return matched / len(shorter)
 
 
+def _observation_orientation(obs: Observation) -> Optional[str]:
+    """按逐行/逐列框的真实像素方向判断横排/竖排，混合或缺失返回 None。"""
+    if not obs.lines:
+        return None
+    vertical = 0
+    for line in obs.lines:
+        if line.height * line.frame_aspect > line.width * 1.2:
+            vertical += 1
+    if vertical == len(obs.lines):
+        return "v"
+    if vertical == 0:
+        return "h"
+    return None
+
+
+def _orientation_compatible(first: Observation, second: Observation) -> bool:
+    first_orientation = _observation_orientation(first)
+    second_orientation = _observation_orientation(second)
+    if first_orientation and second_orientation and first_orientation != second_orientation:
+        return False
+    return True
+
+
 def _observations_match(first: Observation, second: Observation) -> bool:
     if not first.key or not second.key:
         return first.key == second.key
+    if not _orientation_compatible(first, second):
+        return False
     if first.key == second.key:
         return _position_matches(first, second)
     shortest = min(len(first.key), len(second.key))
@@ -823,13 +857,21 @@ def _build_segments(observations: list[Observation], video_end: float,
         bx, by = (b.box[0] + b.box[2]) / 2, (b.box[1] + b.box[3]) / 2
         return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
+    def _positions_near(first: Observation, second: Observation) -> bool:
+        if first.box is None or second.box is None:
+            return True
+        ax, ay = (first.box[0] + first.box[2]) / 2, (first.box[1] + first.box[3]) / 2
+        bx, by = (second.box[0] + second.box[2]) / 2, (second.box[1] + second.box[3]) / 2
+        return abs(ax - bx) <= 0.18 and abs(ay - by) <= 0.25
+
     def _match_score(track: dict, obs: Observation) -> Optional[float]:
         last = track["last"]
         text_similarity = _text_similarity(last.key, obs.key)
         if _observations_match(last, obs):
             return 2.0 + text_similarity - min(_distance(last, obs), 2.0) * 0.15
-        # 漫画分镜平移/气泡移动时位置会变：同文本高相似且附近时间无其它候选时允许接续
-        if last.key and obs.key:
+        # 漫画分镜平移/气泡移动时位置会变：同文本高相似且空间距离合理时允许接续；
+        # 不能跨屏远距离接续，否则前后两条文本相同但位置不同的独立字幕会被吞成一条。
+        if last.key and obs.key and _positions_near(last, obs) and _orientation_compatible(last, obs):
             shortest = min(len(last.key), len(obs.key))
             threshold = 0.92 if shortest < 12 else 0.86
             if shortest >= 4 and text_similarity >= threshold:
@@ -1049,6 +1091,9 @@ def _merge_overlapping_ocr_segments(segments: list[WorkSegment]) -> list[WorkSeg
                 if not related:
                     continue
                 if not _ocr_segments_spatially_close(previous.box, segment.box):
+                    continue
+                if (previous.observations and segment.observations
+                        and not _orientation_compatible(previous.observations[-1], segment.observations[0])):
                     continue
                 if overlap > 0:
                     if overlap < min_duration * 0.35:
@@ -1334,13 +1379,32 @@ class HardSubtitleOCR:
             )
             if box[2] <= box[0] or box[3] <= box[1]:
                 continue
-            lines.append(OCRLine(text, score, box))
+            lines.append(OCRLine(text, score, box, frame_aspect=height / max(1, width)))
         return lines
 
     def _build_observations(self, timestamp: float, raw_lines: list[OCRLine],
                             watermark_keys: Optional[set] = None) -> list[Observation]:
         """每帧返回一组 Observation（每个独立的 cy 簇一个），不再把多轨视频层强行合并。"""
-        lines = [line for line in raw_lines if not _is_corner_line(line)]
+        # 贴边角标只有在明显小于本帧主文字时才按角标删除；正常字幕无论出现在
+        # 画面哪个位置都保留（静态台标另有跨帧持续性水印检测兜底）。
+        if raw_lines:
+            # 角标参照应使用同方向主文字高度：同帧存在很高的竖排字幕时，
+            # 不能用竖排高度去压低正常的小号横排字幕（否则会误删右下/左下正常横排多行）。
+            horizontal_heights = [line.height for line in raw_lines
+                                  if not line.is_vertical]
+            vertical_heights = [line.height for line in raw_lines
+                                if line.is_vertical]
+            horizontal_dominant = max(horizontal_heights) if horizontal_heights else 0.0
+            vertical_dominant = max(vertical_heights) if vertical_heights else 0.0
+            lines = []
+            for line in raw_lines:
+                dominant = (vertical_dominant if line.is_vertical
+                            else horizontal_dominant)
+                if _is_corner_line(line) and dominant > 0 and line.height < dominant * 0.65:
+                    continue
+                lines.append(line)
+        else:
+            lines = []
         if watermark_keys:
             lines = [line for line in lines if not _is_suppressed_watermark(line, watermark_keys)]
         # 字幕带过滤：只保留落在估计字幕垂直带内的行，排除 OP 标题、店招、名牌等上方文本，
@@ -1357,8 +1421,7 @@ class HardSubtitleOCR:
         def height_ok(line: OCRLine) -> bool:
             # 竖排字幕可能占满画面高度（实测 right.mp4 单列从 y=0.025 延伸到 0.96），
             # 不能用 0.90 上限裁掉，否则整句高竖排字幕会被当成异常行全部漏识。
-            vertical = line.height > line.width * 1.5
-            limit = 0.995 if vertical else height_limit
+            limit = 0.995 if line.is_vertical else height_limit
             return 0.012 <= line.height <= limit and line.width >= 0.012
 
         lines = [line for line in lines if height_ok(line)]
@@ -1395,7 +1458,7 @@ class HardSubtitleOCR:
         # - 横排：先按 y 位置合并同一行的左右断裂框，行内从左到右拼接；
         #   不同行从上到下排序，行间用换行分隔。
         def structure_lines(group: list[OCRLine]) -> list[OCRLine]:
-            vertical = all(line.height > line.width * 1.5 for line in group)
+            vertical = all(line.is_vertical for line in group)
             if vertical:
                 columns: list[list[OCRLine]] = []
                 centers: list[tuple[float, float]] = []
@@ -1412,7 +1475,23 @@ class HardSubtitleOCR:
                         columns.append([line])
                         centers.append((cx, width))
                     else:
-                        columns[target].append(line)
+                        # 检测器偶尔会对同一列文字输出嵌套/重叠的重复框（如长列里再套一小段），
+                        # 直接拼接会把同一段文字重复一次；包含关系时只保留内容更多的那个。
+                        duplicate = False
+                        for existing_index, existing in enumerate(columns[target]):
+                            overlap_y = (min(existing.box[3], line.box[3])
+                                         - max(existing.box[1], line.box[1]))
+                            overlap_x = (min(existing.box[2], line.box[2])
+                                         - max(existing.box[0], line.box[0]))
+                            min_height = max(1e-4, min(existing.height, line.height))
+                            min_width = max(1e-4, min(existing.width, line.width))
+                            if overlap_y >= min_height * 0.7 and overlap_x >= min_width * 0.6:
+                                if (len(line.text), line.score) > (len(existing.text), existing.score):
+                                    columns[target][existing_index] = line
+                                duplicate = True
+                                break
+                        if not duplicate:
+                            columns[target].append(line)
                         count = len(columns[target])
                         centers[target] = (
                             sum((item.box[0] + item.box[2]) / 2 for item in columns[target]) / count,
@@ -1437,7 +1516,19 @@ class HardSubtitleOCR:
                     rows.append([line])
                     centers.append((cy, height))
                 else:
-                    rows[target].append(line)
+                    # 同一横排的重叠框（例如拆行得到的局部框与完整检测框）只保留内容更完整者，
+                    # 避免同一段文字在同一行里重复拼接。
+                    duplicate = False
+                    for existing_index, existing in enumerate(rows[target]):
+                        overlap_x = min(existing.box[2], line.box[2]) - max(existing.box[0], line.box[0])
+                        min_width = max(1e-4, min(existing.width, line.width))
+                        if overlap_x >= min_width * 0.6:
+                            if (len(line.text), line.score) > (len(existing.text), existing.score):
+                                rows[target][existing_index] = line
+                            duplicate = True
+                            break
+                    if not duplicate:
+                        rows[target].append(line)
                     count = len(rows[target])
                     centers[target] = (
                         sum((item.box[1] + item.box[3]) / 2 for item in rows[target]) / count,
@@ -1447,32 +1538,60 @@ class HardSubtitleOCR:
             merged_rows.sort(key=lambda item: item.box[1])
             return merged_rows
 
-        # 先把相邻且方向一致的检测框合成一个文字块，再做行/列结构还原
-        lines.sort(key=lambda line: (line.center_y, line.box[0]))
-        groups: list[list[OCRLine]] = []
-        for line in lines:
-            if not groups:
-                groups.append([line])
-                continue
-            previous = groups[-1][-1]
-            gap = line.box[1] - previous.box[3]
-            threshold = min(max(previous.height, line.height), 0.22) * 1.7
-            group_left = min(item.box[0] for item in groups[-1])
-            group_right = max(item.box[2] for item in groups[-1])
-            horizontal_gap = max(line.box[0] - group_right, group_left - line.box[2], 0.0)
-            prev_vertical = previous.height > previous.width * 1.5
-            line_vertical = line.height > line.width * 1.5
-            max_width = max(previous.box[2] - previous.box[0], line.box[2] - line.box[0])
-            same_block_horizontally = (
-                prev_vertical == line_vertical
-                and horizontal_gap <= max(0.04, max_width * 0.75)
-            )
-            if gap <= threshold and same_block_horizontally:
-                groups[-1].append(line)
-            else:
-                groups.append([line])
+        # 先把相邻且方向一致的检测框合成一个文字块，再做行/列结构还原。
+        # 用两两关系聚类而不是只比较按中心 y 排序后的前一个框：竖排各列常常顶端对齐
+        # 但长短差异很大，中心 y 可能和别的横排字幕交错，单链顺序比较会把同一列组打散。
+        def same_block(first: OCRLine, second: OCRLine) -> bool:
+            first_vertical = first.is_vertical
+            second_vertical = second.is_vertical
+            if first_vertical != second_vertical:
+                return False
+            horizontal_gap = max(second.box[0] - first.box[2],
+                                 first.box[0] - second.box[2], 0.0)
+            max_width = max(first.box[2] - first.box[0], second.box[2] - second.box[0])
+            if horizontal_gap > max(0.04, max_width * 0.75):
+                return False
+            if first_vertical:
+                # 竖排列：水平相邻且垂直范围有重叠/顶端或底端对齐；
+                # 同一列被检测器上下切成两段时，x 中心几乎一致且纵向紧邻，也要合并回同一列。
+                overlap = min(first.box[3], second.box[3]) - max(first.box[1], second.box[1])
+                min_height = min(first.height, second.height)
+                max_height = max(first.height, second.height)
+                top_aligned = abs(first.box[1] - second.box[1]) <= max(0.05, max_height * 0.35)
+                bottom_aligned = abs(first.box[3] - second.box[3]) <= max(0.05, max_height * 0.35)
+                center_dx = abs((first.box[0] + first.box[2]) / 2 - (second.box[0] + second.box[2]) / 2)
+                max_width = max(first.width, second.width)
+                vertical_gap = max(second.box[1] - first.box[3], first.box[1] - second.box[3], 0.0)
+                same_column = (center_dx <= max(0.01, max_width * 0.6)
+                               and vertical_gap <= max(0.02, max_width * 1.5))
+                return (same_column or overlap >= min_height * 0.35
+                        or top_aligned or bottom_aligned)
+            # 横排多行：垂直堆叠且水平范围相邻/重叠
+            vertical_gap = max(second.box[1] - first.box[3],
+                               first.box[1] - second.box[3], 0.0)
+            threshold = min(max(first.height, second.height), 0.22) * 1.7
+            return vertical_gap <= threshold
 
-        content_structures: list[list[OCRLine]] = []
+        parent = list(range(len(lines)))
+
+        def find(index: int) -> int:
+            while parent[index] != index:
+                parent[index] = parent[parent[index]]
+                index = parent[index]
+            return index
+
+        for i in range(len(lines)):
+            for j in range(i + 1, len(lines)):
+                if same_block(lines[i], lines[j]):
+                    root_i, root_j = find(i), find(j)
+                    if root_i != root_j:
+                        parent[root_j] = root_i
+        grouped: dict[int, list[OCRLine]] = {}
+        for index, line in enumerate(lines):
+            grouped.setdefault(find(index), []).append(line)
+        groups = list(grouped.values())
+
+        content_groups: list[tuple[list[OCRLine], tuple[float, float, float, float]]] = []
         for group in groups:
             structured = structure_lines(group)
             if not structured:
@@ -1483,8 +1602,24 @@ class HardSubtitleOCR:
                 max(item.box[2] for item in structured),
                 max(item.box[3] for item in structured),
             )
-            if not _is_corner_box(group_box):
-                content_structures.append(structured)
+            content_groups.append((structured, group_box))
+        if content_groups:
+            content_structures = []
+            for structured, box in content_groups:
+                if not _is_corner_box(box):
+                    content_structures.append(structured)
+                    continue
+                # 同样按横排内容组自身的主高度判断角标，不被同帧高竖排组带偏
+                same_orientation = [
+                    other[3] - other[1] for items, other in content_groups
+                    if not all(item.is_vertical for item in items)
+                ]
+                reference = max(same_orientation) if same_orientation else max(
+                    other[3] - other[1] for _items, other in content_groups)
+                if (box[3] - box[1]) >= reference * 0.65:
+                    content_structures.append(structured)
+        else:
+            content_structures = []
         if not content_structures:
             return []
 
@@ -1679,7 +1814,7 @@ class HardSubtitleOCR:
         for _, lines in per_frame:
             candidates = []
             for line in lines:
-                vertical = line.height > line.width * 1.5
+                vertical = line.is_vertical
                 if _is_corner_line(line) or (not vertical and line.height > 0.30) or line.height > 0.995:
                     continue
                 if band and not (band[0] - band[1] <= line.center_y <= band[0] + band[1]):
@@ -1863,8 +1998,28 @@ class HardSubtitleOCR:
         segments = _merge_overlapping_ocr_segments(segments)
         if len(segments) != before_merge:
             print(f"  合并重叠/碎片字幕：{before_merge} -> {len(segments)} 条")
-        output_segments = [SubtitleSegment(seg.start, seg.end, seg.choice.text, box=seg.box)
-                           for seg in segments]
+        def line_boxes_of(seg) -> list[tuple[float, float, float, float]] | None:
+            """横排多行字幕保留每一行的原始检测框，供 ASS 恢复原来的左/右对齐位置。"""
+            text_lines = [line for line in seg.choice.text.splitlines() if line.strip()]
+            if len(text_lines) <= 1:
+                return None
+            target = _normalize_text(seg.choice.text)
+            fallback = None
+            for observation in seg.observations:
+                if len(observation.lines) != len(text_lines):
+                    continue
+                boxes = [tuple(line.box) for line in observation.lines]
+                if _normalize_text(observation.text) == target:
+                    return boxes
+                if fallback is None:
+                    fallback = boxes
+            return fallback
+
+        output_segments = [
+            SubtitleSegment(seg.start, seg.end, seg.choice.text, box=seg.box,
+                            line_boxes=line_boxes_of(seg))
+            for seg in segments
+        ]
         review_images = []
         diagnostics = []
         for index, segment in enumerate(segments, 1):

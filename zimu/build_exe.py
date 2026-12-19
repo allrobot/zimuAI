@@ -98,6 +98,10 @@ def main() -> None:
         doc = HERE / doc_name
         if doc.is_file():
             shutil.copy2(doc, OUT / doc_name)
+    # doc\ 为进阶参考（参数、原理、模型扩展），随分发包一起提供
+    doc_folder = HERE / "doc"
+    if doc_folder.is_dir():
+        copy_tree(doc_folder, OUT / "doc")
     tools_out = OUT / "tools"
     tools_out.mkdir(exist_ok=True)
     for name in ("__init__.py", "hardsub_ocr.py", "subtitle_tools.py", "subtitle_filter.py", "manga_ocr.py"):

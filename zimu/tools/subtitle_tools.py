@@ -281,6 +281,8 @@ class SubtitleSegment:
     text: str     # 文本内容
     # 画面文字归一化坐标 (x1, y1, x2, y2)；有值时 ASS 按原位置/字号输出
     box: Optional[tuple] = None
+    # 横排多行字幕每一行的原始归一化框；用于还原原字幕的左/右对齐关系
+    line_boxes: Optional[list] = None
 
 
 # 语言名称映射（用于显示）
@@ -979,14 +981,18 @@ def _escape_ass_text(value: str) -> str:
 
 
 def _ass_char_units(char: str) -> float:
-    """单个字符在 ASS 中的相对宽度（CJK 全角 1.0，西文约 0.58）。"""
+    """单个字符的相对宽度单位（CJK 全角 1.0，西文约 0.54，空格 0.3）。"""
     import unicodedata
 
-    return 1.0 if unicodedata.east_asian_width(char) in ("W", "F") else 0.58
+    if char.isspace():
+        return 0.3
+    return 1.0 if unicodedata.east_asian_width(char) in ("W", "F") else 0.54
 
 
 def _ass_text_width(text: str, font_size: float) -> float:
-    return sum(_ass_char_units(char) for char in str(text)) * font_size * 1.04
+    # libass 实测：全角墨迹宽约 0.75×字号（旧公式 1.04 高估约 38%，会把靠右的
+    # 原文字幕错误地 clamp 拉向左侧，导致 AI 横字幕整体偏左）
+    return sum(_ass_char_units(char) for char in str(text)) * font_size * 0.75
 
 
 def _estimate_ass_rect(text: str, font_size: int, cx: float, cy: float) -> tuple[float, float, float, float]:
@@ -1075,7 +1081,8 @@ def _vertical_source_columns(raw: str, box_w: float, box_h: float) -> list[str]:
     return [compact] if compact else []
 
 
-def _ass_font_from_box(raw: str, box, width: int, height: int) -> tuple[bool, float]:
+def _ass_font_from_box(raw: str, box, width: int, height: int,
+                       line_boxes=None) -> tuple[bool, float]:
     """根据原文字框推算是否为竖排以及原字幕字号（像素）。
 
     横排：字号 ≈ 字框高度 / 行数 / 0.89（按 libass 实测标定）；
@@ -1086,7 +1093,26 @@ def _ass_font_from_box(raw: str, box, width: int, height: int) -> tuple[bool, fl
     box_w = max(1.0, (x2 - x1) * width)
     box_h = max(1.0, (y2 - y1) * height)
     compact = re.sub(r"\s+", "", str(raw))
-    vertical = (y2 - y1) > (x2 - x1) * 2.0 and len(compact) >= 2
+    # 用像素真实宽高判断方向：归一化坐标在竖屏视频中会把竖排误判成横排。
+    # 多行有多行框时优先看每一行的方向（竖排列每列偏高、横排每行偏宽）；
+    # 单行时按真实框高宽比判断（横排 2 字宽≈2×高，短竖列高≈1.2~2×宽）。
+    vertical = False
+    if len(compact) >= 2:
+        text_lines = [line for line in str(raw).splitlines() if line.strip()]
+        if line_boxes and len(text_lines) > 1 and len(line_boxes) == len(text_lines):
+            tall = 0
+            for lb in line_boxes:
+                if not lb or len(lb) != 4:
+                    continue
+                lw = max(1.0, (float(lb[2]) - float(lb[0])) * width)
+                lh = max(1.0, (float(lb[3]) - float(lb[1])) * height)
+                if lh > lw * 1.2:
+                    tall += 1
+            vertical = tall >= (len(line_boxes) + 1) // 2
+        elif box_h > box_w * 2.0:
+            vertical = True
+        elif "\n" not in str(raw) and box_h > box_w * 1.15:
+            vertical = True
     if vertical:
         columns_text = _vertical_source_columns(raw, box_w, box_h)
         columns = max(1, len(columns_text))
@@ -1098,21 +1124,86 @@ def _ass_font_from_box(raw: str, box, width: int, height: int) -> tuple[bool, fl
         font_by_width = box_w / max(0.75, columns - 0.25)
         font = min(font_by_height, font_by_width)
     else:
-        line_count = max(1, len([line for line in str(raw).splitlines() if line.strip()]))
+        lines = [line for line in str(raw).splitlines() if line.strip()] or [str(raw)]
+        line_count = max(1, len(lines))
         # 实测标定：横排原字号 48 → OCR 字框高约 42（比例 0.875）；96 → 框高 87。
-        # 旧公式除以 1.16 会把字号算小约 23%，因此改为除以 0.89。
-        font = box_h / (line_count * 0.89)
+        font_by_height = box_h / (line_count * 0.89)
+        # 字框宽反推字号：libass 全角墨迹宽约 0.75×字号，不受粗描边/艺术字框高差异影响。
+        longest = max(lines, key=lambda line: sum(_ass_char_units(char) for char in line))
+        units = max(0.5, sum(_ass_char_units(char) for char in longest))
+        font_by_width = box_w / (units * 0.75)
+        ratio = font_by_width / max(1e-3, font_by_height)
+        # 正常文字框（含粗描边导致框偏高）优先用宽度反推；只有框明显比文字宽得多/窄得
+        # 离谱（人工框/异常检测）时才退回高度公式。
+        font = font_by_width if 0.5 <= ratio <= 1.8 else font_by_height
     return vertical, max(8.0, font)
+
+
+def _source_column_centers(line_boxes, count: int, width: int) -> Optional[list[float]]:
+    """从竖排逐列原始框提取列中心像素 x（按阅读顺序：右列在前）。"""
+    if not line_boxes or len(line_boxes) != count:
+        return None
+    centers: list[float] = []
+    for box in line_boxes:
+        if not box or len(box) != 4:
+            return None
+        centers.append((float(box[0]) + float(box[2])) / 2 * width)
+    centers.sort(reverse=True)
+    return centers
+
+
+def _horizontal_alignment(raw: str, line_boxes) -> str:
+    """根据横排每行原文字框判断对齐方式：left / right / center。"""
+    lines = [line for line in str(raw).splitlines() if line.strip()]
+    if len(lines) <= 1 or not line_boxes or len(line_boxes) != len(lines):
+        return "center"
+    x1s: list[float] = []
+    x2s: list[float] = []
+    centers: list[float] = []
+    widths: list[float] = []
+    for box in line_boxes:
+        if not box or len(box) != 4:
+            return "center"
+        left, right = float(box[0]), float(box[2])
+        if right <= left:
+            return "center"
+        x1s.append(left)
+        x2s.append(right)
+        centers.append((left + right) / 2)
+        widths.append(right - left)
+    # 两行由同一个合并框等分拆出（拆行识别时两行共用同一外框）→ 原排版按左对齐还原
+    if max(x1s) - min(x1s) < 0.012 and max(x2s) - min(x2s) < 0.012:
+        return "left"
+    average_w = sum(widths) / len(widths)
+    dx1 = max(x1s) - min(x1s)
+    dx2 = max(x2s) - min(x2s)
+    # 左/右对齐的两行：一侧边缘几乎重合，另一侧因行长不同明显错开；
+    # 居中对齐的两行则是左右两侧错开量大致相等。
+    if dx1 <= max(0.015, average_w * 0.12) and dx1 < dx2 * 0.5:
+        return "left"
+    if dx2 <= max(0.015, average_w * 0.12) and dx2 < dx1 * 0.5:
+        return "right"
+    if max(centers) - min(centers) <= max(0.015, average_w * 0.25):
+        return "center"
+    if dx1 <= max(0.018, average_w * 0.15):
+        return "left"
+    if dx2 <= max(0.018, average_w * 0.15):
+        return "right"
+    return "center"
 
 
 def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
                          start: float, end: float,
                          source_regions: list[tuple[float, float, tuple[float, float, float, float]]],
                          placed: list[tuple[float, float, tuple[float, float, float, float]]],
-                         width: int, height: int) -> tuple[list[tuple[str, str]], tuple[float, float, float, float]]:
+                         width: int, height: int,
+                         horizontal_align: str = "center",
+                         line_boxes=None) -> tuple[list[tuple[str, str]], tuple[float, float, float, float]]:
     """围绕原文字框在上下左右附近找空位（不遮挡其它原文字框/已排字幕、不出屏幕）。
 
-    返回 (事件列表[(覆盖标签, 正文)], 外接矩形)。竖排字幕保留原有多列排版
+    找空位的优先顺序：横排先上下、再左右；竖排先左右、再上下（竖排放上下会让人
+    在竖直方向找字，观感差）。返回 (事件列表[(覆盖标签, 正文)], 外接矩形)。
+    竖排字幕保留原有多列排版
     （每列一个事件，阅读顺序从右到左），不再把多列压成一行。
     严格保持原地换行/分列；附近实在放不下时逐级缩小字号 -> 屏幕内兜底。
     """
@@ -1152,11 +1243,14 @@ def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
     def clamp_top(value: float, caption_h: float) -> float:
         return max(edge, min(height - edge - caption_h, value))
 
-    # 横向字幕优先上下避让；竖排字幕优先左右贴边找空位，并优先放到靠画面中间的一侧
+    # 横排字幕优先在原文上下找空位（保持原 X 位置，视线也自然落在原字幕附近）；
+    # 上下都放不下时再依次试右侧、左侧。
+    # 竖排字幕优先在原文左右找空位（竖排是自上而下的竖线，左右并排观看更自然，
+    # 放到上下会让观众在竖直方向找字，体验差）；左右都放不下时再试下方、上方。
     if vertical:
         center_x = (source_rect[0] + source_rect[2]) / 2
-        order = (("left", "right", "below", "above") if center_x > width / 2
-                 else ("right", "left", "below", "above"))
+        sides = ("left", "right") if center_x > width / 2 else ("right", "left")
+        order = sides + ("below", "above")
     else:
         order = ("below", "above", "right", "left")
 
@@ -1165,9 +1259,19 @@ def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
             return None
         source_cx = (source_rect[0] + source_rect[2]) / 2
         source_cy = (source_rect[1] + source_rect[3]) / 2
+
+        def anchor_cx() -> float:
+            if horizontal_align == "left":
+                left = max(edge, min(width - edge - caption_w, source_rect[0]))
+                return left + caption_w / 2
+            if horizontal_align == "right":
+                left = max(edge, min(width - edge - caption_w, source_rect[2] - caption_w))
+                return left + caption_w / 2
+            return clamp_center_x(source_cx, caption_w)
+
         for side in order:
             if side == "below":
-                cx = clamp_center_x(source_cx, caption_w)
+                cx = anchor_cx()
                 top = source_rect[3] + gap
                 for _ in range(24):
                     rect = (cx - caption_w / 2, top, cx + caption_w / 2, top + caption_h)
@@ -1180,7 +1284,7 @@ def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
                     top = pushed
                 rect = (cx - caption_w / 2, top, cx + caption_w / 2, top + caption_h)
             elif side == "above":
-                cx = clamp_center_x(source_cx, caption_w)
+                cx = anchor_cx()
                 top = source_rect[1] - gap - caption_h
                 for _ in range(24):
                     rect = (cx - caption_w / 2, top, cx + caption_w / 2, top + caption_h)
@@ -1224,25 +1328,35 @@ def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
                 return cx, top, rect
         return None
 
-    def vertical_columns(font_size: int) -> tuple[list[str], float, float]:
-        """按阅读顺序（右列在前）返回原始竖排列；保持原列数，不自动拆列/换行。"""
+    def vertical_columns(font_size: int) -> tuple[list[str], float, float, list[float]]:
+        """按阅读顺序（右列在前）返回原始竖排列；优先沿用原始逐列框的实际列间距。"""
         columns = _vertical_source_columns(
             raw, max(1.0, source_rect[2] - source_rect[0]),
             max(1.0, source_rect[3] - source_rect[1]))
         if not columns:
             columns = [re.sub(r"\s+", "", str(raw))]
-        # 列内行距与列间距实测约等于 1 倍字号；单列墨迹宽约 0.75×字号
-        block_w = (len(columns) - 1) * font_size + font_size * 0.75
+        ink_w = font_size * 0.75
+        source_cx = (source_rect[0] + source_rect[2]) / 2
+        centers = _source_column_centers(line_boxes, len(columns), width)
+        if centers:
+            relative = [center - source_cx for center in centers]
+            middle = (min(relative) + max(relative)) / 2
+            offsets = [value - middle for value in relative]
+            block_w = (max(relative) - min(relative)) + ink_w
+        else:
+            # 没有逐列框时按列间距=1×字号估算，仍保持右列在前、左右对称
+            offsets = [((len(columns) - 1) / 2 - index) * font_size
+                       for index in range(len(columns))]
+            block_w = (len(columns) - 1) * font_size + ink_w
         block_h = max(len(column) for column in columns) * font_size * 1.02
-        return columns, block_w, block_h
+        return columns, block_w, block_h, offsets
 
     def vertical_events(columns: list[str], font_size: int, cx: float, top: float,
-                        block_w: float) -> list[tuple[str, str]]:
+                        offsets: list[float]) -> list[tuple[str, str]]:
         # columns 为阅读顺序：columns[0] 在最右侧，向左依次排列
         events: list[tuple[str, str]] = []
-        right = cx + block_w / 2
         for index, column in enumerate(columns):
-            column_cx = right - font_size * 0.75 / 2 - index * font_size
+            column_cx = cx + (offsets[index] if index < len(offsets) else 0.0)
             body = r"\N".join(_escape_ass_text(char) for char in column)
             events.append((f"{{\\an8\\pos({round(column_cx)},{round(top)})\\fs{font_size}}}", body))
         return events
@@ -1256,22 +1370,36 @@ def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
     for scale in scales:
         font_size = max(min_font, int(round(base_size * scale)))
         if vertical:
-            columns, caption_w, caption_h = vertical_columns(font_size)
+            columns, caption_w, caption_h, col_offsets = vertical_columns(font_size)
             result = try_place(caption_w, caption_h, max(gap_base, font_size * 0.3))
             if result is not None:
                 cx, top, rect = result
-                return vertical_events(columns, font_size, cx, top, caption_w), rect
+                return vertical_events(columns, font_size, cx, top, col_offsets), rect
             last_font, last_w, last_h = font_size, caption_w, caption_h
             continue
         display = raw
         if not display.strip():
             continue
+        lines = [line for line in display.splitlines() if line.strip()]
         estimate = _estimate_ass_rect(display, font_size, 0, 0)
         caption_w = estimate[2] - estimate[0]
         caption_h = estimate[3] - estimate[1]
         result = try_place(caption_w, caption_h, max(gap_base, font_size * 0.3))
         if result is not None:
             cx, top, rect = result
+            if len(lines) > 1 and horizontal_align in ("left", "right"):
+                # 双行/多行横字幕保持原排版的左对齐或右对齐（逐行独立事件），
+                # 而不是用 \an8 把每一行都居中。
+                step = font_size * 1.02
+                aligned: list[tuple[str, str]] = []
+                for index, line in enumerate(lines):
+                    line_y = round(top + index * step)
+                    if horizontal_align == "left":
+                        overlay = f"{{\\an7\\pos({round(rect[0])},{line_y})\\fs{font_size}}}"
+                    else:
+                        overlay = f"{{\\an9\\pos({round(rect[2])},{line_y})\\fs{font_size}}}"
+                    aligned.append((overlay, _escape_ass_text(line)))
+                return aligned, rect
             overlay = f"{{\\an8\\pos({round(cx)},{round(top)})\\fs{font_size}}}"
             return [(overlay, _escape_ass_text(display))], rect
         last_font, last_w, last_h = font_size, caption_w, caption_h
@@ -1281,25 +1409,63 @@ def _place_avoid_caption(raw: str, source_rect, vertical: bool, base_size: int,
     source_cx = (source_rect[0] + source_rect[2]) / 2
     source_cy = (source_rect[1] + source_rect[3]) / 2
     if vertical:
-        columns, caption_w, caption_h = vertical_columns(font_size)
+        columns, caption_w, caption_h, col_offsets = vertical_columns(font_size)
         cx = clamp_center_x(source_cx, caption_w)
         top = clamp_top(source_cy - caption_h / 2, caption_h)
         rect = (cx - caption_w / 2, top, cx + caption_w / 2, top + caption_h)
-        return vertical_events(columns, font_size, cx, top, caption_w), rect
+        return vertical_events(columns, font_size, cx, top, col_offsets), rect
     if last_w <= 0 or last_h <= 0:
         estimate = _estimate_ass_rect(raw, font_size, 0, 0)
         last_w, last_h = estimate[2] - estimate[0], estimate[3] - estimate[1]
-    cx = clamp_center_x(source_cx, last_w)
+    if horizontal_align == "left":
+        left = max(edge, min(width - edge - last_w, source_rect[0]))
+        cx = left + last_w / 2
+    elif horizontal_align == "right":
+        left = max(edge, min(width - edge - last_w, source_rect[2] - last_w))
+        cx = left + last_w / 2
+    else:
+        cx = clamp_center_x(source_cx, last_w)
     top = clamp_top(source_cy - last_h / 2, last_h)
     rect = (cx - last_w / 2, top, cx + last_w / 2, top + last_h)
+    lines = [line for line in str(raw).splitlines() if line.strip()]
+    if len(lines) > 1 and horizontal_align in ("left", "right"):
+        step = font_size * 1.02
+        aligned: list[tuple[str, str]] = []
+        for index, line in enumerate(lines):
+            line_y = round(top + index * step)
+            if horizontal_align == "left":
+                overlay = f"{{\\an7\\pos({round(rect[0])},{line_y})\\fs{font_size}}}"
+            else:
+                overlay = f"{{\\an9\\pos({round(rect[2])},{line_y})\\fs{font_size}}}"
+            aligned.append((overlay, _escape_ass_text(line)))
+        return aligned, rect
     overlay = f"{{\\an8\\pos({round(cx)},{round(top)})\\fs{font_size}}}"
     return [(overlay, _escape_ass_text(raw))], rect
 
 
+def _cover_background_event(seg_start: float, seg_end: float, text_rect,
+                            source_rect, width: int, height: int
+                            ) -> tuple[int, float, float, str, str, str]:
+    """覆盖原文字位置时在字幕下方垫一块半透明模糊暗底，遮住原字幕防止重影看不清。"""
+    pad = max(12.0, min(width, height) * 0.016)
+    x1 = max(0.0, min(text_rect[0], source_rect[0]) - pad)
+    y1 = max(0.0, min(text_rect[1], source_rect[1]) - pad)
+    x2 = min(float(width), max(text_rect[2], source_rect[2]) + pad)
+    y2 = min(float(height), max(text_rect[3], source_rect[3]) + pad)
+    box_w = max(1, round(x2 - x1))
+    box_h = max(1, round(y2 - y1))
+    blur = max(4, int(round(min(width, height) * 0.008)))
+    overlay = (f"{{\\an7\\pos({round(x1)},{round(y1)})\\p1\\1c&H000000&\\1a&H48&"
+               f"\\bord0\\shad0\\blur{blur}}}")
+    body = f"m 0 0 l {box_w} 0 l {box_w} {box_h} l 0 {box_h}{{\\p0}}"
+    return (0, seg_start, seg_end, "Default", overlay, body)
+
+
 def _follow_vertical_events(raw: str, box, source_font: float, width: int, height: int,
                             edge: float, seg_start: float, seg_end: float,
-                            placed: list) -> tuple[list[tuple[str, str]], tuple[float, float, float, float]]:
-    """跟随原文字位置的竖排字幕：按原字号竖排；严格保留原列数（右列在前），不自动分列。"""
+                            placed: list, line_boxes=None
+                            ) -> tuple[list[tuple[str, str]], tuple[float, float, float, float]]:
+    """覆盖原文字位置（原“跟随”）的竖排字幕：按原字号竖排；严格保留原列数（右列在前），不自动分列。"""
     x1, y1, x2, y2 = (max(0.0, min(1.0, float(v))) for v in box)
     # raw 中每行是一列，顺序为阅读顺序（右列在前）；列数必须与原字幕一致
     compact_lines = _vertical_source_columns(raw, max(1.0, (x2 - x1) * width),
@@ -1310,21 +1476,29 @@ def _follow_vertical_events(raw: str, box, source_font: float, width: int, heigh
     # 竖排单列至少要容纳一个字宽/高
     font = min(font, max(8.0, (height - 2 * edge) / 1.02), max(8.0, (width - 2 * edge) / 0.78))
 
-    def columns_for(current_font: float) -> tuple[list[str], float, float]:
-        # 保持原列数；放不下时只缩小字号，不自动拆成更多列
-        columns = list(compact_lines)
-        # 列间距=1×字号；单列墨迹宽约 0.75×字号
-        block_w = (len(columns) - 1) * current_font + current_font * 0.75
-        block_h = max(len(column) for column in columns) * current_font * 1.02
-        return columns, block_w, block_h
-
-    columns, block_w, block_h = columns_for(font)
-    while (block_w > width - 2 * edge or block_h > height - 2 * edge) and font > 8.0:
-        font *= 0.94
-        columns, block_w, block_h = columns_for(font)
-
     cx = (x1 + x2) / 2 * width
     cy = (y1 + y2) / 2 * height
+    source_centers = _source_column_centers(line_boxes, len(compact_lines), width)
+
+    def columns_for(current_font: float) -> tuple[list[str], float, float, list[float]]:
+        # 保持原列数；优先沿用原始逐列框的实际列位置/列间距
+        columns = list(compact_lines)
+        ink_w = current_font * 0.75
+        if source_centers:
+            offsets = [center - cx for center in source_centers]
+            block_w = (max(offsets) - min(offsets)) + ink_w
+        else:
+            offsets = [((len(columns) - 1) / 2 - index) * current_font
+                       for index in range(len(columns))]
+            block_w = (len(columns) - 1) * current_font + ink_w
+        block_h = max(len(column) for column in columns) * current_font * 1.02
+        return columns, block_w, block_h, offsets
+
+    columns, block_w, block_h, col_offsets = columns_for(font)
+    while (block_w > width - 2 * edge or block_h > height - 2 * edge) and font > 8.0:
+        font *= 0.94
+        columns, block_w, block_h, col_offsets = columns_for(font)
+
     new_cx, new_cy = _reposition_ass_rect(
         cx, cy, block_w, block_h, seg_start, seg_end, placed, width, height)
     left = new_cx - block_w / 2
@@ -1336,10 +1510,8 @@ def _follow_vertical_events(raw: str, box, source_font: float, width: int, heigh
         events.append((f"{{\\an5\\pos({round(new_cx)},{round(new_cy)})\\fs{font_size}}}", body))
     else:
         # 多列竖排：columns[0] 放最右侧，向左依次排列，保持每列逐字竖排
-        col_ink = font_size * 0.75
-        right = left + block_w
         for index, column in enumerate(columns):
-            column_cx = right - col_ink / 2 - index * font_size
+            column_cx = new_cx + (col_offsets[index] if index < len(col_offsets) else 0.0)
             body = r"\N".join(_escape_ass_text(char) for char in column)
             events.append((f"{{\\an8\\pos({round(column_cx)},{round(top)})\\fs{font_size}}}", body))
     rect = (left, top, left + block_w, top + block_h)
@@ -1348,12 +1520,13 @@ def _follow_vertical_events(raw: str, box, source_font: float, width: int, heigh
 
 def _follow_horizontal_event(raw: str, box, source_font: float, width: int, height: int,
                              edge: float, seg_start: float, seg_end: float,
-                             placed: list) -> tuple[tuple[str, str], tuple[float, float, float, float]]:
-    """跟随原文字位置的横排字幕：字号与原字幕一致；保留原始换行，不自动加行。"""
+                             placed: list, line_boxes=None,
+                             horizontal_align: str = "center"
+                             ) -> tuple[list[tuple[str, str]], tuple[float, float, float, float]]:
+    """覆盖原文字位置（原“跟随”）的横排字幕：字号与原字幕一致；保留原始换行，不自动加行。"""
     x1, y1, x2, y2 = (max(0.0, min(1.0, float(v))) for v in box)
     cx = (x1 + x2) / 2 * width
     cy = (y1 + y2) / 2 * height
-    original_lines = max(1, len([line for line in str(raw).splitlines() if line.strip()]))
     max_width = width - 2 * edge
     min_font = max(8.0, min(width, height) * 0.008)
     font = max(min_font, source_font)
@@ -1369,6 +1542,32 @@ def _follow_horizontal_event(raw: str, box, source_font: float, width: int, heig
             break
         font = max(min_font, font * 0.92)
     font_size = max(8, int(round(font)))
+    lines = [line for line in str(raw).splitlines() if line.strip()]
+    if len(lines) > 1 and horizontal_align in ("left", "right") and line_boxes \
+            and len(line_boxes) == len(lines):
+        # 原文字幕是左/右对齐的多行：逐行按原始框的锚点与行位置覆盖，避免被强制居中
+        line_step = font_size * 1.02
+        text_w = max(_ass_text_width(line, font_size) for line in lines)
+        total_h = len(lines) * line_step
+        rect_cx = (x1 + x2) / 2 * width
+        rect_cy = (y1 + y2) / 2 * height
+        new_cx, new_cy = _reposition_ass_rect(
+            rect_cx, rect_cy, text_w, total_h, seg_start, seg_end, placed, width, height)
+        shift_x = new_cx - rect_cx
+        top = new_cy - total_h / 2
+        events: list[tuple[str, str]] = []
+        for index, line in enumerate(lines):
+            box_item = line_boxes[index]
+            line_y = round(top + index * line_step)
+            if horizontal_align == "left":
+                anchor = float(box_item[0]) * width + shift_x
+                overlay = f"{{\\an7\\pos({round(anchor)},{line_y})\\fs{font_size}}}"
+            else:
+                anchor = float(box_item[2]) * width + shift_x
+                overlay = f"{{\\an9\\pos({round(anchor)},{line_y})\\fs{font_size}}}"
+            events.append((overlay, _escape_ass_text(line)))
+        rect = (new_cx - text_w / 2, top, new_cx + text_w / 2, top + total_h)
+        return events, rect
     display = raw
     body = _escape_ass_text(display)
     estimate = _estimate_ass_rect(display, font_size, cx, cy)
@@ -1377,12 +1576,16 @@ def _follow_horizontal_event(raw: str, box, source_font: float, width: int, heig
         seg_start, seg_end, placed, width, height)
     rect = _estimate_ass_rect(display, font_size, new_cx, new_cy)
     overlay = f"{{\\an5\\pos({round(new_cx)},{round(new_cy)})\\fs{font_size}}}"
-    return (overlay, body), rect
+    return [(overlay, body)], rect
 
 
 def _build_ass_events(segments: List[SubtitleSegment], width: int, height: int,
-                      layout: str) -> list[tuple[float, float, str, str]]:
-    """把字幕段排版为若干 (开始, 结束, 覆盖标签, 正文)，供 ASS / SSA 共用。"""
+                      layout: str) -> list[tuple[int, float, float, str, str, str]]:
+    """把字幕段排版为若干 (图层, 开始, 结束, 样式, 覆盖标签, 正文)，供 ASS / SSA 共用。
+
+    layout=follow（界面“覆盖原文字位置”）时，文字上方用 Cover 样式（加粗描边），
+    并在图层 0 额外垫一块半透明模糊暗底，盖住画面里原有字幕防止重影。
+    """
     edge = max(4.0, min(width, height) * 0.012)
     base_size = max(12, int(round(min(width, height) * 0.042)))
     max_font = min(width, height) * 0.15
@@ -1392,40 +1595,56 @@ def _build_ass_events(segments: List[SubtitleSegment], width: int, height: int,
         box = getattr(seg, "box", None)
         if box is not None and len(box) == 4:
             source_regions.append((seg.start, seg.end, _ass_box_rect(box, width, height)))
-    events: list[tuple[float, float, str, str]] = []
+    events: list[tuple[int, float, float, str, str, str]] = []
     for seg in sorted(segments, key=lambda item: (item.start, item.end)):
         raw = str(seg.text)
         body = _escape_ass_text(raw)
         overlay = ""
         box = getattr(seg, "box", None)
         if box is not None and len(box) == 4 and layout != "bottom":
-            vertical, source_font = _ass_font_from_box(raw, box, width, height)
+            line_boxes = getattr(seg, "line_boxes", None)
+            vertical, source_font = _ass_font_from_box(
+                raw, box, width, height, line_boxes=line_boxes)
+            if not vertical:
+                # 横排 AI 字体比原文字略大：统一缩小 8%（竖排保持原标定不变）
+                source_font *= 0.92
             source_font = max(8.0, min(source_font, max_font))
+            line_boxes = getattr(seg, "line_boxes", None)
+            horizontal_align = "center" if vertical else _horizontal_alignment(raw, line_boxes)
             if layout == "avoid":
                 source_rect = _ass_box_rect(box, width, height)
                 # 与原字幕保持相同字号（不再用 base_size 砍小竖排字号）
                 desired = max(8, int(round(source_font)))
                 avoid_events, rect = _place_avoid_caption(
                     raw, source_rect, vertical, desired, seg.start, seg.end,
-                    source_regions, placed, width, height)
+                    source_regions, placed, width, height,
+                    horizontal_align=horizontal_align, line_boxes=line_boxes)
                 placed.append((seg.start, seg.end, rect))
                 for overlay, body in avoid_events:
-                    events.append((seg.start, seg.end, overlay, body))
+                    events.append((0, seg.start, seg.end, "Default", overlay, body))
             elif vertical:
                 column_events, rect = _follow_vertical_events(
                     raw, box, source_font, width, height, edge,
-                    seg.start, seg.end, placed)
+                    seg.start, seg.end, placed, line_boxes=line_boxes)
                 placed.append((seg.start, seg.end, rect))
+                source_rect = _ass_box_rect(box, width, height)
+                events.append(_cover_background_event(
+                    seg.start, seg.end, rect, source_rect, width, height))
                 for column_overlay, column_body in column_events:
-                    events.append((seg.start, seg.end, column_overlay, column_body))
+                    events.append((1, seg.start, seg.end, "Cover", column_overlay, column_body))
             else:
-                (overlay, body), rect = _follow_horizontal_event(
+                follow_events, rect = _follow_horizontal_event(
                     raw, box, source_font, width, height, edge,
-                    seg.start, seg.end, placed)
+                    seg.start, seg.end, placed,
+                    line_boxes=line_boxes, horizontal_align=horizontal_align)
                 placed.append((seg.start, seg.end, rect))
-                events.append((seg.start, seg.end, overlay, body))
+                source_rect = _ass_box_rect(box, width, height)
+                events.append(_cover_background_event(
+                    seg.start, seg.end, rect, source_rect, width, height))
+                for follow_overlay, follow_body in follow_events:
+                    events.append((1, seg.start, seg.end, "Cover", follow_overlay, follow_body))
         else:
-            events.append((seg.start, seg.end, overlay, body))
+            events.append((0, seg.start, seg.end, "Default", overlay, body))
     return events
 
 
@@ -1434,8 +1653,9 @@ def generate_ass(segments: List[SubtitleSegment], output_path: str, layout: str 
     """生成 ASS 字幕文件：白字黑描边，按视频真实分辨率与原文字框排版。
 
     layout:
-      follow（默认）：跟随 OCR 原文字位置与字号，空间重叠时自动避让；竖排文字按竖列还原。
-      avoid：参考 LinguaGacha 的“避让原文字框”布局，在附近找空位，拥挤时换行/缩字号。
+      avoid（默认）：参考 LinguaGacha 的“避让原文字框”布局，在附近找空位，拥挤时换行/缩字号。
+      follow：覆盖原文字位置（原“跟随”）：在原 OCR 位置与字号显示，文字下方自动垫
+              半透明模糊暗底并加粗描边，避免与原字幕重叠看不清；重叠时自动避让。
       bottom：不定位，统一使用底部居中常规字幕样式。
     video_size: 视频真实宽高 (width, height)；缺省回退 1920×1080。
     """
@@ -1446,11 +1666,13 @@ def generate_ass(segments: List[SubtitleSegment], output_path: str, layout: str 
     base_size = max(12, int(round(min(width, height) * 0.042)))
     margin = max(8, int(round(min(width, height) * 0.04)))
     outline = max(1, int(round(min(width, height) * 0.0028)))
+    cover_outline = max(3, int(round(min(width, height) * 0.0055)))
     layout = (layout or "avoid").strip().lower()
     if layout not in ("follow", "avoid", "bottom"):
         layout = "avoid"
     try:
         events = _build_ass_events(segments, width, height, layout)
+        has_cover = any(style == "Cover" for _layer, _start, _end, style, _overlay, _body in events)
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write("[Script Info]\n")
             f.write("Title: Generated by AI 字幕工作台\n")
@@ -1467,14 +1689,16 @@ def generate_ass(segments: List[SubtitleSegment], output_path: str, layout: str 
                    "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
                    "Alignment, MarginL, MarginR, MarginV, Encoding\n")
             f.write(f"Style: Default,Arial,{base_size},&H00FFFFFF,&H000000FF,&H00000000,&HFF000000,"
-                   f"0,0,0,0,100,100,0,0,1,{outline},0,2,{margin},{margin},{margin},1\n\n")
-
-            f.write("[Events]\n")
+                    f"0,0,0,0,100,100,0,0,1,{outline},0,2,{margin},{margin},{margin},1\n")
+            if has_cover:
+                f.write(f"Style: Cover,Arial,{base_size},&H00FFFFFF,&H000000FF,&H00000000,&HFF000000,"
+                        f"0,0,0,0,100,100,0,0,1,{cover_outline},0,2,{margin},{margin},{margin},1\n")
+            f.write("\n[Events]\n")
             f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-            for seg_start, seg_end, overlay, body in events:
+            for layer, seg_start, seg_end, style, overlay, body in events:
                 start = format_timestamp(seg_start, "ass")
                 end = format_timestamp(seg_end, "ass")
-                f.write(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{overlay}{body}\n")
+                f.write(f"Dialogue: {layer},{start},{end},{style},,0,0,0,,{overlay}{body}\n")
         return True
     except Exception as e:
         print(f"生成 ASS 文件失败: {e}")
@@ -1507,11 +1731,13 @@ def generate_ssa(segments: List[SubtitleSegment], output_path: str,
     base_size = max(12, int(round(min(width, height) * 0.042)))
     margin = max(8, int(round(min(width, height) * 0.04)))
     outline = max(1, int(round(min(width, height) * 0.0028)))
+    cover_outline = max(3, int(round(min(width, height) * 0.0055)))
     layout = (layout or "avoid").strip().lower()
     if layout not in ("follow", "avoid", "bottom"):
         layout = "avoid"
     try:
         events = _build_ass_events(segments, width, height, layout)
+        has_cover = any(style == "Cover" for _layer, _start, _end, style, _overlay, _body in events)
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write("[Script Info]\n")
             f.write("Title: Generated by AI 字幕工作台\n")
@@ -1526,14 +1752,16 @@ def generate_ssa(segments: List[SubtitleSegment], output_path: str,
                    "TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, "
                    "Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\n")
             f.write(f"Style: Default,Arial,{base_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
-                   f"0,0,1,{outline},0,2,{margin},{margin},{margin},0,1\n\n")
-
-            f.write("[Events]\n")
+                    f"0,0,1,{outline},0,2,{margin},{margin},{margin},0,1\n")
+            if has_cover:
+                f.write(f"Style: Cover,Arial,{base_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+                        f"0,0,1,{cover_outline},0,2,{margin},{margin},{margin},0,1\n")
+            f.write("\n[Events]\n")
             f.write("Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-            for seg_start, seg_end, overlay, body in events:
+            for layer, seg_start, seg_end, style, overlay, body in events:
                 start = format_timestamp(seg_start, "ass")
                 end = format_timestamp(seg_end, "ass")
-                f.write(f"Dialogue: Marked=0,{start},{end},Default,,0,0,0,,{overlay}{body}\n")
+                f.write(f"Dialogue: Marked={layer},{start},{end},{style},,0,0,0,,{overlay}{body}\n")
         return True
     except Exception as e:
         print(f"生成 SSA 文件失败: {e}")

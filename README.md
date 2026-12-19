@@ -25,7 +25,8 @@ zimuAI/
 │  ├─ build_portable_envs.py     创建 runtime_ocr / runtime_ocr129 / runtime_asr
 │  ├─ build_exe.py               从 zimu 内资源组装 dist/SubtitleStudio
 │  ├─ make_portable_zip.py       生成便携 zip
-│  ├─ 使用说明.txt / 模型使用手册.txt
+│  ├─ 使用说明.txt / 模型使用手册.txt  用户手册（只讲怎么用）
+│  ├─ doc/                       进阶文档（技术细节与参数.txt / 模型扩展与下载.txt）
 │  ├─ config.ini                 OCR/ASR、语言映射、筛选配置
 │  ├─ tools/                     识别引擎（hardsub_ocr.py / subtitle_tools.py / subtitle_filter.py / manga_ocr.py）
 │  ├─ tests/test_regression.py   字幕生成回归测试
@@ -58,7 +59,7 @@ python zimu\build_portable_envs.py
 
 ## 模型下载
 
-统一放 `zimu/models/`，详见 `zimu/模型使用手册.txt`。可选模型推荐直接用界面【下载可选模型】或脚本：
+统一放 `zimu/models/`，详见 `zimu/模型使用手册.txt`（进阶细节见 `zimu/doc/模型扩展与下载.txt`）。可选模型推荐直接用界面【下载可选模型】或脚本：
 
 ```powershell
 .\zimu\runtime_asr\python.exe zimu\download_optional_models.py --all

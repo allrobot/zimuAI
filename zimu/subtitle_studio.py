@@ -51,7 +51,7 @@ VAD_MODES = (
 # 画面选项卡：字幕布局（默认避让原文字框）
 LAYOUT_MODES = (
     ("避让原文字框（默认）", "avoid"),
-    ("跟随原文字位置", "follow"),
+    ("覆盖原文字位置", "follow"),
     ("底部居中", "bottom"),
 )
 # 兼容旧版 app_config.json 里保存的中文语言名
@@ -529,22 +529,40 @@ def find_subtitle_file(video: Path) -> Path | None:
 
 
 class WindowsDropTarget:
-    """用 Win32 API 给窗口添加“拖入文件/文件夹”支持（不依赖第三方库）。
+    """用 Win32 API 给窗口添加拖放支持与程序级激活/失活事件（不依赖第三方库）。
 
-    注意：回调运行在窗口消息处理中，不能直接操作 Tk 控件，
-    因此只把路径追加到队列，由界面定时器取出后再更新。
+    - WM_DROPFILES / WM_ACTIVATEAPP：窗口过程中只记录事件并 SetEvent 唤醒等待线程，
+      不调用任何 Tcl/Tk 接口（否则在文件选择框等模态窗口消息循环里重入 Tk 会触发
+      PyEval_RestoreThread 崩溃），也不使用定时器轮询。
+    - 等待线程由系统事件对象唤醒后，通过 Tk 的线程安全调度把事件交回主线程处理。
     """
 
     WM_DROPFILES = 0x0233
+    WM_ACTIVATEAPP = 0x001C
     GWLP_WNDPROC = -4
+    INFINITE = 0xFFFFFFFF
 
-    def __init__(self, toplevel: tk.Misc, on_paths):
+    def __init__(self, toplevel: tk.Misc, on_paths, on_activate=None, on_deactivate=None):
         self.registered = False
         self._on_paths = on_paths
+        self._on_activate = on_activate
+        self._on_deactivate = on_deactivate
+        self._toplevel = toplevel
         self._old_proc = None
+        self._pending_events: list[tuple[str, object]] = []
+        self._lock = threading.Lock()
+        self._running = True
+        self._event = None
         try:
             user32 = ctypes.windll.user32
             shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateEventW.restype = wintypes.HANDLE
+            kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
+                                              wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
             hwnd = user32.GetParent(toplevel.winfo_id()) or toplevel.winfo_id()
             prototype = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, ctypes.c_uint,
                                            ctypes.c_size_t, ctypes.c_ssize_t)
@@ -558,13 +576,24 @@ class WindowsDropTarget:
             shell32.DragFinish.argtypes = [wintypes.HANDLE]
             self._user32 = user32
             self._shell32 = shell32
+            self._kernel32 = kernel32
             self._hwnd = hwnd
+            self._event = kernel32.CreateEventW(None, False, False, None)
+            if not self._event:
+                raise OSError("CreateEventW failed")
             self._proc = prototype(self._handler)
             self._old_proc = user32.SetWindowLongPtrW(hwnd, self.GWLP_WNDPROC, self._proc)
             shell32.DragAcceptFiles(hwnd, True)
             self.registered = True
+            threading.Thread(target=self._worker, name="WindowEventPump", daemon=True).start()
         except Exception:  # noqa: BLE001
             self.registered = False
+
+    def _enqueue(self, kind: str, data=None) -> None:
+        with self._lock:
+            self._pending_events.append((kind, data))
+        if self._event:
+            self._kernel32.SetEvent(self._event)
 
     def _handler(self, hwnd, message, wparam, lparam):
         if message == self.WM_DROPFILES:
@@ -579,11 +608,54 @@ class WindowsDropTarget:
                     paths.append(buffer.value)
                 self._shell32.DragFinish(drop)
                 if paths:
-                    self._on_paths(paths)
+                    self._enqueue("paths", paths)
             except Exception:  # noqa: BLE001
                 pass
             return 0
-        return self._user32.CallWindowProcW(self._old_proc, hwnd, message, wparam, lparam)
+        result = self._user32.CallWindowProcW(self._old_proc, hwnd, message, wparam, lparam)
+        if message == self.WM_ACTIVATEAPP:
+            self._enqueue("activate" if wparam else "deactivate")
+        return result
+
+    def _worker(self) -> None:
+        """等待系统事件对象，有窗口消息时把事件调度回 Tk 主线程。"""
+        while self._running:
+            if self._kernel32.WaitForSingleObject(self._event, self.INFINITE) != 0:
+                break
+            if not self._running:
+                break
+            with self._lock:
+                events, self._pending_events = self._pending_events, []
+            if not events:
+                continue
+            try:
+                self._toplevel.after(0, self._deliver, events)
+            except Exception:  # noqa: BLE001
+                if not self._running:
+                    break
+
+    def _deliver(self, events: list[tuple[str, object]]) -> None:
+        """在 Tk 主线程中按顺序处理窗口消息事件。"""
+        for kind, data in events:
+            if kind == "paths":
+                callback, args = self._on_paths, (data,)
+            elif kind == "activate":
+                callback, args = self._on_activate, ()
+            else:
+                callback, args = self._on_deactivate, ()
+            if callback is not None:
+                try:
+                    callback(*args)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def close(self) -> None:
+        self._running = False
+        if self._event:
+            try:
+                self._kernel32.SetEvent(self._event)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @functools.lru_cache(maxsize=1)
@@ -855,6 +927,8 @@ class RecognizeTab(ttk.Frame):
         self.run_durations: list[float] = []
         self._last_tick_text = ""
         self._cpu_notified = False
+        self._models_refreshing = False
+        self._model_refresh_seq = 0
 
         self.ffmpeg_var = tk.StringVar(value=app.settings.get(f"{kind}_ffmpeg", "") or default_ffmpeg())
         # 打包版自带 ffmpeg：不再让用户填路径；仅当内置缺失（如源码运行）时才显示输入框
@@ -931,6 +1005,8 @@ class RecognizeTab(ttk.Frame):
         self.btn_folder.grid(row=row, column=0, sticky="w", pady=(pad, 4))
         self.btn_videos = ttk.Button(self, text="选择视频", command=self.choose_videos)
         self.btn_videos.grid(row=row, column=1, sticky="w", padx=(6, 0), pady=(pad, 4))
+        self.btn_refresh = ttk.Button(self, text="刷新列表", command=self.refresh_tasks, width=10)
+        self.btn_refresh.grid(row=row, column=4, sticky="e", pady=(pad, 4))
         self.btn_clear = ttk.Button(self, text="清空列表", command=self.clear_tasks, width=10)
         self.btn_clear.grid(row=row, column=5, sticky="w", padx=(6, 0), pady=(pad, 4))
 
@@ -1063,7 +1139,7 @@ class RecognizeTab(ttk.Frame):
     def _set_editable(self, editable: bool) -> None:
         """运行/暂停期间锁定配置；只有终止或整批结束才恢复。"""
         state = "!disabled" if editable else "disabled"
-        widgets = [self.btn_folder, self.btn_videos, self.btn_clear, self.lang_combo,
+        widgets = [self.btn_folder, self.btn_videos, self.btn_refresh, self.btn_clear, self.lang_combo,
                    self.format_combo, self.refresh_models_btn, self.download_model_btn,
                    self.restore_defaults_btn]
         for name in ("vad_combo", "layout_combo"):
@@ -1185,6 +1261,56 @@ class RecognizeTab(ttk.Frame):
             return
         self.reset_tasks(indexes)
 
+    def _sync_task_statuses(self) -> int:
+        """按磁盘字幕文件同步各任务状态，返回发生变化的项数。"""
+        changed = 0
+        for task in self.tasks:
+            exists = has_subtitle(task.path)
+            if task.status in ("pending", "skip"):
+                new_status = "skip" if exists else "pending"
+                if new_status != task.status:
+                    task.status = new_status
+                    task.detail = "已存在字幕文件" if new_status == "skip" else ""
+                    task.stage = ""
+                    task.started_at = 0.0
+                    task.elapsed = 0.0
+                    changed += 1
+            elif task.status == "done" and not exists:
+                task.status = "pending"
+                task.detail = ""
+                task.stage = ""
+                task.started_at = 0.0
+                task.elapsed = 0.0
+                changed += 1
+        return changed
+
+    def refresh_tasks(self) -> None:
+        """按磁盘上是否已有同名字幕重新同步列表状态（手动删除/新增字幕后点此刷新）。"""
+        if self.runner.running or self.runner.paused:
+            messagebox.showinfo("任务未结束", "请先点击“终止处理”，再刷新列表。")
+            return
+        if not self.tasks:
+            self.status_var.set("列表为空，无需刷新")
+            return
+        changed = self._sync_task_statuses()
+        self.refresh_table()
+        if changed:
+            self.status_var.set(f"列表已刷新：{changed} 项状态已更新")
+        else:
+            self.status_var.set("列表已刷新：字幕状态与磁盘一致")
+
+    def auto_refresh_tasks(self) -> None:
+        """窗口从非活动切回时自动刷新：不弹窗，保留当前页码，页码越界时收束到末页。"""
+        if self.runner.running or self.runner.paused:
+            return
+        if not self.tasks:
+            return
+        changed = self._sync_task_statuses()
+        # refresh_table 保留 self.page 作为当前页；页数减少导致越界时会自动夹到最后一页
+        self.refresh_table()
+        if changed:
+            self.status_var.set(f"列表已自动刷新：{changed} 项状态已更新")
+
     def open_subtitle_location(self, index: int) -> None:
         task = self.tasks[index]
         subtitle = find_subtitle_file(task.path)
@@ -1281,29 +1407,75 @@ class RecognizeTab(ttk.Frame):
         except OSError as exc:
             messagebox.showerror("下载可选模型", f"启动下载脚本失败：{exc}")
 
-    def reload_models(self) -> None:
-        """重新扫描 models/ocr 或 models/asr，无需重启即可扩展模型下拉框。"""
-        if self.runner.running or self.runner.paused:
-            self.status_var.set("任务进行中，请先终止处理再刷新模型")
-            return
-        self._hide_model_tip()
-        current = self.model_var.get()
-        self.models = discover_models(self.kind)
-        names = [name for name, _path in self.models]
+    def _apply_models_snapshot(self, snapshot, current: str, manual: bool = False) -> None:
+        models, language_names, rules, descriptions = snapshot
+        names = [name for name, _path in models]
+        changed = (models != self.models
+                   or (language_names, rules, descriptions)
+                   != (self._language_names, self._model_language_rules, self._model_descriptions))
+        self.models = models
+        self._language_names = language_names
+        self._model_language_rules = rules
+        self._model_descriptions = descriptions
         self.model_combo.configure(values=names)
         if names:
             self.model_combo.state(["!disabled"])
             if current not in names:
                 self.model_var.set(names[0])
                 self.app.settings.set(f"{self.kind}_model", names[0])
-            self.refresh_language_options(reload_config=True)
-            self.status_var.set(f"已刷新模型：{len(names)} 个（{'、'.join(names)}）")
+            self.refresh_language_options(reload_config=False)
+            if manual:
+                self.status_var.set(f"已刷新模型：{len(names)} 个（{'、'.join(names)}）")
+            elif changed:
+                self.status_var.set(f"模型列表已自动刷新：{len(names)} 个")
         else:
             self.model_combo.state(["disabled"])
             self.model_var.set("未找到模型文件夹")
-            self.refresh_language_options(reload_config=True)
-            self.status_var.set(
-                f"未找到模型：请把模型文件夹放入 {APP_DIR / 'models' / self.kind} 后重试")
+            self.refresh_language_options(reload_config=False)
+            if manual:
+                self.status_var.set(
+                    f"未找到模型：请把模型文件夹放入 {APP_DIR / 'models' / self.kind} 后重试")
+
+    def reload_models(self) -> None:
+        """重新扫描 models/ocr 或 models/asr，无需重启即可扩展模型下拉框。"""
+        if self.runner.running or self.runner.paused:
+            self.status_var.set("任务进行中，请先终止处理再刷新模型")
+            return
+        self._model_refresh_seq += 1
+        self._models_refreshing = False
+        self._hide_model_tip()
+        current = self.model_var.get()
+        try:
+            snapshot = self._scan_models_snapshot(self.kind)
+        except Exception as exc:  # noqa: BLE001
+            self.status_var.set(f"刷新模型失败：{exc}")
+            return
+        self._apply_models_snapshot(snapshot, current, manual=True)
+
+    @staticmethod
+    def _scan_models_snapshot(kind: str) -> tuple:
+        """扫描模型目录并读取语言/说明配置，返回可跨线程安全传递的普通 tuple。"""
+        language_names, rules = load_language_config()
+        return discover_models(kind), language_names, rules, load_model_descriptions()
+
+    def auto_refresh_models(self) -> None:
+        """窗口切回时自动刷新模型：磁盘扫描和配置读取放到后台线程，不阻塞主线程。"""
+        if self.runner.running or self.runner.paused or self._models_refreshing:
+            return
+        self._models_refreshing = True
+        self._model_refresh_seq += 1
+        seq = self._model_refresh_seq
+        kind = self.kind
+        current = self.model_var.get()
+
+        def worker() -> None:
+            try:
+                snapshot = self._scan_models_snapshot(kind)
+                self.post("models_refreshed", seq, snapshot, None, current, True)
+            except Exception as exc:  # noqa: BLE001
+                self.post("models_refreshed", seq, None, str(exc), current, True)
+
+        threading.Thread(target=worker, name=f"AutoRefreshModels-{kind}", daemon=True).start()
 
     # ---------- 选择与校验 ----------
     def _initial_dir(self) -> str:
@@ -1816,6 +1988,16 @@ class RecognizeTab(ttk.Frame):
                     self._set_editable(False)
                     self.status_var.set("开始处理…")
                     self.runner.start()
+                elif kind == "models_refreshed":
+                    seq, snapshot, error, current_model, auto = payload
+                    if seq != self._model_refresh_seq:
+                        continue
+                    self._models_refreshing = False
+                    if error is not None:
+                        if not auto:
+                            self.status_var.set(f"刷新模型失败：{error}")
+                        continue
+                    self._apply_models_snapshot(snapshot, current_model, manual=not auto)
         except queue.Empty:
             pass
         self.after(100, self._poll_events)
@@ -1932,7 +2114,6 @@ class StudioApp(tk.Tk):
         self.settings = AppConfig()
         self.gpu_lock = threading.Lock()
         self.gpu_owner: str | None = None
-        self._pending_drop: list[str] = []
         self._fit_job: str | None = None
         self._last_geom = ""
 
@@ -1950,9 +2131,11 @@ class StudioApp(tk.Tk):
         notebook.add(self.asr_tab, text="字幕识别（语音）")
         notebook.bind("<<NotebookTabChanged>>", lambda _e: self.after(50, self.fit_height))
 
-        # 拖放：回调只入队，真正的添加交给 _drain_drop（主线程定时器）
-        self.drop_target = WindowsDropTarget(self, self._on_drop_paths)
-        self.after(300, self._drain_drop)
+        # 窗口消息（拖放、激活/失活）由 WM_DROPFILES / WM_ACTIVATEAPP 系统消息驱动，
+        # 经内部等待线程调度回 Tk 主线程处理，不使用定时器轮询
+        self.drop_target = WindowsDropTarget(
+            self, self._on_drop_paths,
+            on_activate=self._on_app_activated, on_deactivate=self._on_app_deactivated)
 
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self.fit_height)
@@ -1998,19 +2181,40 @@ class StudioApp(tk.Tk):
         self._fit_job = None
         self.fit_height()
 
-    def _on_drop_paths(self, paths: list[str]) -> None:
-        self._pending_drop.extend(paths)
+    def _unpost_all_comboboxes(self) -> None:
+        for tab in (self.ocr_tab, self.asr_tab):
+            for name in ("lang_combo", "format_combo", "layout_combo", "vad_combo", "model_combo"):
+                combo = getattr(tab, name, None)
+                if combo is None:
+                    continue
+                try:
+                    popdown = f"{combo}.popdown"
+                    if (combo.tk.call("winfo", "exists", popdown)
+                            and int(combo.tk.call("winfo", "viewable", popdown))):
+                        combo.tk.call("ttk::combobox::Unpost", combo)
+                        hide_tip = getattr(tab, "_hide_model_tip", None)
+                        if hide_tip is not None:
+                            hide_tip()
+                except tk.TclError:
+                    pass
 
-    def _drain_drop(self) -> None:
+    def _on_app_deactivated(self) -> None:
+        """窗口失活（Alt+Tab、点击其它程序）时立即收起下拉框，由 WM_ACTIVATEAPP 触发。"""
+        self._unpost_all_comboboxes()
+
+    def _on_app_activated(self) -> None:
+        """窗口重新激活时自动刷新任务列表与模型列表（WM_ACTIVATEAPP 事件驱动）。"""
         try:
-            if self._pending_drop:
-                raw = self._pending_drop[:]
-                self._pending_drop.clear()
-                tab = self.current_tab()
-                if tab is not None:
-                    tab.add_dropped(raw)
-        finally:
-            self.after(300, self._drain_drop)
+            for tab in (self.ocr_tab, self.asr_tab):
+                tab.auto_refresh_tasks()
+                tab.auto_refresh_models()
+        except tk.TclError:
+            pass
+
+    def _on_drop_paths(self, paths: list[str]) -> None:
+        tab = self.current_tab()
+        if tab is not None:
+            tab.add_dropped(paths)
 
     def current_tab(self) -> "RecognizeTab | None":
         try:
@@ -2054,6 +2258,7 @@ class StudioApp(tk.Tk):
         for tab in pages:
             if tab.runner.process and tab.runner.process.poll() is None:
                 tab.runner._kill_process_tree()
+        self.drop_target.close()
         self.destroy()
 
 
